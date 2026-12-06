@@ -36,7 +36,7 @@ three strongest peaks of the four tip channels together and takes the most plaus
   other: their shadows can coincide) or the visible shadow tip is uncertain (< 0.2).
 
 It never reports less than the strongest peaks alone would. Whole videos, run like live (`scripts/eval_videos.py
---detector ml [--no-pick]`), rod-capable weights r4b:
+--detector ml [--no-pick]`), rod-capable weights r4b (published as v2, what `make weights` fetches):
 
 | | strongest peak | picked |
 |---|---|---|
@@ -46,7 +46,7 @@ It never reports less than the strongest peaks alone would. Whole videos, run li
 | long rod clip: forceps found, on/off switches | 86.4 %, 388 | 91.0 %, 174 |
 | container video (easy) | unchanged | unchanged |
 
-The published v1 weights (no rod channels) gain more, having more to fix: long rod clip forceps found 73.6 -> 88.2 %,
+The earlier v1 weights (no rod channels, `make weights V=v1`) gain more, having more to fix: long rod clip forceps found 73.6 -> 88.2 %,
 switches 772 -> 312; rod video 77.4 -> 91.2 %, 684 -> 258; the 14 hand-labelled frames 79 / 89 -> 89 / 100 %. Picked,
 both weights are level on the forceps video; r4b stays ahead where there is a rod (and only r4b finds the rod).
 No measurable cost (16.2 -> 16.3 ms per frame including decoding the peaks). A single image (`/detect`) is picked
