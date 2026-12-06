@@ -124,8 +124,42 @@ r5a = the r4b recipe with that rod set, r5b = r4b fine-tuned on it; picked, with
 
 On the held-out rod blocks r5a sees the shadow in 91 frames where r4b only held one and loses it in 26; the 8 added
 ones looked at are on the shadow tip. The forceps video did not gain anything from rod labels and came out slightly
-worse, which may be run-to-run noise (not measured). Not published: a round with the same teacher on the forceps
-footage as well would be the next step.
+worse - run-to-run noise, as the next round shows.
+
+### r6: the forceps video labelled the same way, and how much is noise (not published)
+The same teacher over the forceps video (`gen_rod_rays.py`, blocks 1000:1500 3100:3500 4000:4700 kept out, they hold
+the 14 hand-labelled frames: 387 certain + 128 bridged frames), built into a second `--rod` folder with
+`gen_rod.py --shadow-needs-tips --extra-wins --no-rod`. Runs: **r4s** = the r4b recipe again with `--seed 1` (what
+two runs of one recipe differ by), **r6a** = r4b recipe on both folders with the forceps video's rod rows absent,
+**r6c/r6d** = the same with those rows ignored (two seeds), **r6e/r6f** = r4b fine-tuned gently on them (8 epochs,
+lr 1e-4, two seeds). Picked, with the rays; shares are of the frames with a forceps:
+
+| never trained on | r4b (v2) | r4s | r6a | r6c / r6d | r6e / r6f |
+|---|---|---|---|---|---|
+| rod video blocks (1600): shadow seen | 67.6 % | 67.6 % | 71.8 % | 71.6 / 75.5 % | 73.5 / 74.4 % |
+| ... from a peak >= 0.3 | 48.4 % | 46.9 % | | 55.0 / 55.5 % | 53.4 / 54.8 % |
+| ... the rod itself found (frames) | 1344 | 1362 | 1236 | 1273 / 1267 | 1307 / 1321 |
+| long clip before the rod video (878, a cube instead of the rod): shadow seen | 24.3 % | 27.5 % | 31.2 % | 26.2 / 33.4 % | 28.9 / 34.0 % |
+| ... from a peak >= 0.5 | 19.5 % | 19.3 % | | 20.0 / 20.3 % | 19.9 / 20.0 % |
+| ... seen and > 8 deg off the ray (frames) | 10 | 12 | | 17 / 40 | 27 / 48 |
+| forceps video, held-out blocks (1600): shadow seen | 91.8 % | 88.0 % | 92.0 % | 91.3 / 91.1 % | 91.5 / 90.7 % |
+| ... from a peak >= 0.5 | 62.0 % | 54.6 % | | 62.5 / 59.1 % | 58.9 / 53.0 % |
+| forceps video, all frames: shadow seen / jumps | 84.4 %, 29 | 80.9 %, 27 | 85.0 %, 24 | 84.5 / 84.7 %, 20 / 14 | 85.2 / 85.5 %, 14 / 24 |
+| 14 hand-labelled frames: shadow tips within 10 / 25 px | 89 / 100 % | 89 / 100 % | 89 / 100 % | 89 / 100 % both | 89 / 100 % both |
+
+* Two runs of the same recipe differ by up to 4 points of "shadow seen" and 7 points of confident peaks on the
+  forceps video: nothing smaller than that is a result. By that measure the forceps video is unchanged by all of it.
+* The gain next to the rod is real: +5 to +7 points of shadows from a real peak on the blocks never trained on, in
+  every run with the new labels and not in the control.
+* It costs rod detections on those blocks (scores of 0.4-0.6 in r4b fall under the 0.3 threshold, the rod is plainly
+  there): -8 % with the forceps video's rod rows absent, -5 % with them ignored (what `--no-rod` does now), -2 to
+  -3 % with the gentle fine-tune.
+* The other added detections are weak peaks, and of 8 doubtful ones looked at enlarged 4 are wrong: on a corner of
+  the cube's shadow (3) and on the end of the rod's shadow (1). The cube is in no training frame.
+
+None of them is published: better in one place, slightly worse in two, and the labels come from the model itself,
+so a round can only spread what it already does where it is certain. What is missing is footage and ground truth of
+the hard cases (tool high above the retina, shadows of other objects), not another round.
 
 ## Train (GPU server)
 ```bash

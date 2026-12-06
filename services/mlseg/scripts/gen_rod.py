@@ -29,6 +29,10 @@ ap.add_argument("--extra", nargs="*", default=[], help="{frame: {'rows': ..., 's
 ap.add_argument("--out", required=True)
 ap.add_argument("--val-out", default="")
 ap.add_argument("--holdout", nargs="*", default=[], help="frame ranges a:b never used for training")
+ap.add_argument("--extra-wins", action="store_true", help="a present row of --extra replaces what --ckpt says "
+                "(the extra file comes from a better teacher, e.g. gen_rod_rays.py)")
+ap.add_argument("--no-rod", action="store_true", help="footage without a rod: the rod rows are ignored, whatever is "
+                "red (labelled absent they cost rod detections on rod footage, see the README)")
 ap.add_argument("--shadow-needs-tips", action="store_true", help="forceps tips present but no shadow seen by --ckpt: "
                 "ignore the shadow instead of labelling it absent (the forceps-only model misses shadows next to the rod)")
 ap.add_argument("--step", type=int, default=3)
@@ -77,7 +81,7 @@ def rows(k, img, p, sc):
     pts[:6], st[:6] = forceps_rows(p, sc)
     if a.shadow_needs_tips and st[0] == 1 and st[1] == 1:
         st[[2, 3, 5]] = np.where(st[[2, 3, 5]] == 0, -1, st[[2, 3, 5]])
-    rod = find_rod(img)
+    rod = None if a.no_rod else find_rod(img)
     if rod is None:
         st[6:8] = 0
         stats["rod_abs"] += 1
@@ -92,10 +96,12 @@ def rows(k, img, p, sc):
     elif isinstance(sh, list):
         pts[8:10], st[8:10] = np.array(sh, np.float32), 1
         stats["shadow"] += 1
+    if a.no_rod:
+        st[6:10] = -1
     if str(k) in extra:
         e = extra[str(k)]
         for i, (xy, s) in enumerate(zip(e["rows"], e["state"])):
-            if s != -1 and st[i] == -1:
+            if s != -1 and (st[i] == -1 or (a.extra_wins and s == 1)):
                 pts[i], st[i] = xy, s
     stats["forceps"] += int(st[0] == 1)
     return pts, st
