@@ -40,13 +40,15 @@ It never reports less than the strongest peaks alone would. Whole videos, run li
 
 | | strongest peak | picked |
 |---|---|---|
-| forceps video, 14 hard hand-labelled frames not trained on: shadow tips within 10 / 25 px | 79 / 86 % | 89 / 100 % |
+| forceps video, 14 hard hand-labelled frames not trained on: shadow tips within 10 / 25 px | 79 / 86 % | 86 / 96 % |
 | forceps video: shadow tips jumping > 25 px off their track | 95 frames | 46 |
 | rod video: forceps found, on/off switches | 89.9 %, 310 | 94.2 %, 136 |
 | long rod clip: forceps found, on/off switches | 86.4 %, 388 | 91.0 %, 174 |
 | container video (easy) | unchanged | unchanged |
 
-With the published v1 weights (no rod channels) on the long rod clip: forceps found 73.6 -> 88.2 %, switches 772 -> 312.
+The published v1 weights (no rod channels) gain more, having more to fix: long rod clip forceps found 73.6 -> 88.2 %,
+switches 772 -> 312; rod video 77.4 -> 91.2 %, 684 -> 258; the 14 hand-labelled frames 79 / 89 -> 89 / 100 %. Picked,
+both weights are level on the forceps video; r4b stays ahead where there is a rod (and only r4b finds the rod).
 No measurable cost (16.2 -> 16.3 ms per frame including decoding the peaks). A single image (`/detect`) is picked
 without memory; only the live stream remembers the previous frame.
 
