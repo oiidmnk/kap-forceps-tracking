@@ -101,6 +101,32 @@ all with the tips behind the rod or outside the view; in 30 % the shadow is not 
 tool is high above the retina and its shadow wide and blurred, which the net scores 0.03-0.07. The latter needs
 labelled frames of that kind, not post-processing.
 
+### Trying it in the weights: r5 (not published)
+`scripts/gen_rod_rays.py` makes forceps-shadow labels for rod footage with the live detector (picker, light) as the
+teacher: frames where all four tips are certain and on their rays, and gaps of up to 90 frames between two such
+frames, bridged by interpolating the offset tip -> shadow - the model's own weak peak within 14 px of that, else the
+interpolation if the offset changed < 20 px. Every label must lie on its jaw's ray, in the lit view and not on the rod
+(a shadow tip on the rod is not there to see: the rod only shows the shaft's shadow as a dark band; the stream treats
+a shadow pixel on the rod as a point of the rod). 716 certain + 243 bridged frames (the earlier round: 123), 12
+bridged ones looked at, all on the visible shadow tip. `gen_rod.py --shadow-needs-tips` no longer labels a shadow
+absent where the forceps-only model sees the tips but no shadow (82 frames).
+
+r5a = the r4b recipe with that rod set, r5b = r4b fine-tuned on it; picked, with the rays:
+
+| | r4b (v2) | r5a | r5b |
+|---|---|---|---|
+| rod video, blocks never trained on (1600 frames): forceps with a seen shadow / held | 67.6 / 31.4 % | 71.6 / 27.7 % | 71.7 / 28.3 % |
+| ... shadow jumps | 22 | 14 | 22 |
+| long rod clip before the rod video starts (878 frames, not trained on): seen shadow | 24.3 % | 28.1 % | 28.8 % |
+| forceps video: seen shadow / held / jumps | 84.4 / 8.7 %, 29 | 82.6 / 12.8 %, 34 | 82.1 / 11.6 %, 43 |
+| forceps video, 14 hand-labelled frames: shadow tips within 10 / 25 px | 89 / 100 % | 89 / 100 % | 89 / 100 % |
+| container video | | unchanged | unchanged |
+
+On the held-out rod blocks r5a sees the shadow in 91 frames where r4b only held one and loses it in 26; the 8 added
+ones looked at are on the shadow tip. The forceps video did not gain anything from rod labels and came out slightly
+worse, which may be run-to-run noise (not measured). Not published: a round with the same teacher on the forceps
+footage as well would be the next step.
+
 ## Train (GPU server)
 ```bash
 python scripts/gen_pseudo.py --ckpt <old.pt> --material material --detector-src ../detector/src --background data/background.png --out data/train6
