@@ -24,7 +24,7 @@ while True:
         for t in ('forceps', 'shadow'):
             a = getattr(d, t)
             for k in ('left_tip', 'right_tip', 'junction'):
-                row += [round(getattr(a, k)[0], 1), round(getattr(a, k)[1], 1)] if a.ok else ['', '']
+                row += [round(getattr(a, k)[0], 1), round(getattr(a, k)[1], 1)] if a.ok and getattr(a, k) else ['', '']
         f.writerow(row); w.write(annotate(im, d))
         if i % 300 == 0: print(i, round(time.time() - t0), 's', flush=True)
     i += 1

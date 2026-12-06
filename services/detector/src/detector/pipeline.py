@@ -83,10 +83,13 @@ class Detection:
 class Detector:
     def __init__(self, cfg: Settings | None = None, background: Background | None = None):
         self.cfg = cfg or Settings()
-        self.bg = background or Background(self.cfg.background_path, self.cfg.work_size)
+        self.bg = background or self.new_background(self.cfg.background_path)
         self._disc_cache: tuple = ("unset", None)
         self.roi: tuple[float, float, float] | None = None   # eye circle (cx, cy, r) in raw frame px
         self.view: np.ndarray | None = None                  # image the last detection refers to
+
+    def new_background(self, path: str | None = None) -> Background:
+        return Background(path, self.cfg.work_size, self.cfg.background_align, self.cfg.exposure_comp)
 
     # --- geometry of the work frame <-> original frame ---
     def normalize(self, frame: np.ndarray) -> np.ndarray:
@@ -119,7 +122,7 @@ class Detector:
         scale = s / n
         return work, (lambda p: (p[0] * scale + ox, p[1] * scale + oy))
 
-    def detect(self, frame: np.ndarray, adapt: bool = False, prepared=None) -> Detection:
+    def detect(self, frame: np.ndarray, adapt: bool = False, prepared=None, priors=None) -> Detection:
         """`prepared` = (work, mapper) from _prepare(), if the caller already normalised the frame."""
         t0 = cv2.getTickCount()
         work, back = prepared or self._prepare(frame)
@@ -129,14 +132,22 @@ class Detector:
         if self._disc_cache[0] != eye:
             self._disc_cache = (eye, disc(self.cfg.work_size, self.cfg.disc_eye if eye else self.cfg.disc_radius, eye))
         analysis = self._disc_cache[1]
-        res = {}
+        res, tool = {}, np.zeros_like(forceps_m)
+        origin = np.asarray(back((0, 0)))
+        scale = np.asarray(back((1, 1))) - origin
         for name, m in (("forceps", forceps_m), ("shadow", shadow_m)):
             m = m * analysis
-            j: Jaws = analyze(isolate_tool(m) if name == "shadow" else m)
-            res[name] = (ToolPose(True, "", *(back(getattr(j, k)) for k in POINTS)) if j.ok
-                         else ToolPose(False, j.reason))
+            prior = (priors or {}).get(name)
+            if prior is not None:
+                prior = (np.asarray(prior) - origin) / scale
+            j: Jaws = analyze(isolate_tool(m) if name == "shadow" else m, prior=prior)
+            if j.blob is not None:
+                tool |= j.blob
+            res[name] = (ToolPose(True, j.reason, *(None if getattr(j, k) is None else back(getattr(j, k))
+                                                    for k in POINTS)) if j.ok else ToolPose(False, j.reason))
         if adapt and from_model:
-            self.bg.adapt(work, cv2.dilate(forceps_m | shadow_m, np.ones((15, 15), np.uint8)))
+            grow = np.ones((15, 15), np.uint8)
+            self.bg.adapt(work, cv2.dilate(forceps_m | shadow_m, grow), cv2.dilate(tool, grow))
         ms = (cv2.getTickCount() - t0) / cv2.getTickFrequency() * 1000
         self.view = work if self.roi is not None else frame
         size = work.shape[1::-1] if self.roi is not None else frame.shape[1::-1]

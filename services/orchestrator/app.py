@@ -468,6 +468,29 @@ async def put_stream_inputs(
     return response.json()
 
 
+async def select_candidate(
+    stream_url: str,
+    payloads: list[dict[str, Any]],
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> int:
+    """Index of the first candidate (they come in order of preference) whose forceps is plausible in 3D.
+
+    The stream reconstructs each without publishing it. If none is plausible the first one that can be
+    reconstructed at all is taken, else the first; a stream that cannot validate leaves the choice at the first.
+    """
+    try:
+        async with httpx.AsyncClient(transport=transport, timeout=2.0) as client:
+            response = await client.post(f"{stream_url.rstrip('/')}/validate", json={"candidates": payloads})
+        results = response.json()["results"] if response.status_code < 400 else []
+    except (httpx.HTTPError, ValueError, KeyError):
+        results = []
+    for accept in (lambda r: r.get("valid") and not r.get("implausible"), lambda r: r.get("valid")):
+        for index, result in enumerate(results[:len(payloads)]):
+            if accept(result):
+                return index
+    return 0
+
+
 async def get_stream_inputs(
     stream_url: str,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -705,7 +728,14 @@ def create_app(
         without the rod removes it.
         """
         try:
-            points = validate_manual_points(payload)
+            candidates = payload.get("candidates") if isinstance(payload, dict) else None
+            if candidates is None:
+                hypotheses = [validate_manual_points(payload)]
+            elif not isinstance(candidates, list) or not 1 <= len(candidates) <= 8:
+                raise OrchestratorError("expected between one and eight point candidates")
+            else:
+                hypotheses = [validate_manual_points(candidate) for candidate in candidates]
+            points = hypotheses[0]
             calibration = service.state.calibration_store.load()
             forceps = {}
             if "left_tip_px" not in points:
@@ -713,7 +743,13 @@ def create_app(
                 forceps = {key: current[key] for key in REQUIRED_CLASS_TO_INPUT.values() if current.get(key) is not None}
                 if len(forceps) < len(REQUIRED_CLASS_TO_INPUT):
                     raise OrchestratorError("no forceps points yet: the stream needs one frame with the forceps first")
-            stream_payload = {**await to_stream(calibration), **forceps, **points}
+            base = {**await to_stream(calibration), **forceps}
+            selected = 0
+            if len(hypotheses) > 1:
+                selected = await select_candidate(
+                    service.state.stream_url, [{**base, **p} for p in hypotheses], service.state.stream_transport)
+                points = hypotheses[selected]
+            stream_payload = {**base, **points}
             stream_result = await put_stream_inputs(
                 service.state.stream_url,
                 stream_payload,
@@ -727,6 +763,7 @@ def create_app(
         return {
             "calibration": calibration,
             "predicted_points": points,
+            "selected": selected,
             "stream_payload": stream_payload,
             "stream_result": stream_result,
         }

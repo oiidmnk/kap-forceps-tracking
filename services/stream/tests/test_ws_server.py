@@ -66,6 +66,30 @@ def test_put_inputs_rejects_missing_required_fields(tmp_path):
     asyncio.run(exercise())
 
 
+def test_candidate_validation_does_not_publish_or_write(tmp_path):
+    from ws_server import compute_positions, validate_candidates
+
+    async def exercise():
+        path = tmp_path / "inputs.json"
+        path.write_text(json.dumps(VALID_INPUTS))
+        before = path.read_bytes()
+        # Tips exactly where the reconstruction puts them are plausible; a shadow far off the retina is not.
+        positions = compute_positions(dict(VALID_INPUTS))
+        cx, cy = VALID_INPUTS["eye_center_px"]
+        seen = lambda p: [cx + p[0] * VALID_INPUTS["eye_radius_px"], cy + p[1] * VALID_INPUTS["eye_radius_px"]]
+        fits = {**VALID_INPUTS, "left_tip_px": seen(positions["left_tip_forceps"]),
+                "right_tip_px": seen(positions["right_tip_forceps"])}
+        off = {**fits, **{key: [fits[key][0] + 25, fits[key][1] + 25] for key in ("left_tip_px", "right_tip_px")}}
+        broken = {key: value for key, value in VALID_INPUTS.items() if key != "left_tip_px"}
+        response = await validate_candidates(FakeRequest({"input_path": path}, {"candidates": [fits, off, broken]}))
+        good, bad, invalid = json.loads(response.text)["results"]
+        assert good["valid"] and good["implausible"] is None and good["residual_px"] < 1e-6
+        assert bad["valid"] and bad["implausible"] and bad["residual_px"] > 10
+        assert not invalid["valid"] and "missing" in invalid["error"]
+        assert path.read_bytes() == before
+    asyncio.run(exercise())
+
+
 def test_viewer_and_websocket_routes_coexist(tmp_path):
     from aiohttp.test_utils import TestClient, TestServer
     from ws_server import build_app

@@ -107,16 +107,33 @@ and eye roll. API: `GET/PUT /api/calibration`, `POST /api/apply-calibration`, `G
 2. **Shadow mask** – `V / V_background < 0.88` while still red-saturated (vessels cancel out). Needs a background:
    `data/background.png` (default) or learned from the feed with `BACKGROUND_PATH=` (~8 s while tools move;
    *Reset & relearn* in the orchestrator).
-3. **Geometry** (`detector/geometry.py`) – largest blob → principal axis → the stretch with two runs is the open jaw
-   pair; outer ends = tips, where the gap closes = junction.
+   The retina moves below the fixed view (up to ~45 px in the sample videos), so the reference follows it
+   (`BACKGROUND_ALIGN`, on): its fine texture (vessels) is registered to every frame and grows into retina that
+   comes into view, while the illumination, the eye circle and everything outside it stay put. `EXPOSURE_COMP` (on)
+   scales it with the exposure. What is taken for a shadow but is not the tool fades into the reference slowly, so
+   an object in view while the background was learned does not stay a "shadow" for ever.
+3. **Geometry** (`detector/geometry.py`) – elongated blob → principal axis → the stretch with two runs is the open jaw
+   pair; outer ends = tips, where the gap closes = junction. A tool that tapers to one point without a fork (jaws
+   closed, or one behind the other) gives that point for both tips (`reason: "jaws closed"`).
 4. **Live** – points EMA-smoothed (`SMOOTHING`) and pushed at `PUSH_HZ`; forceps points only in frames with all four
    tips. The learned segmenter also pushes the **rod** (both ends + the shadow each casts): a rod-only frame keeps the
    last forceps pose, a lost rod is held (`live.RodHold`), a resting one steadied (`live.RodFilter`). The stream
    reconstructs each rod end like a forceps tip, with the same camera. Contact is decided in the image
    (`detector/contact.py`); on contact the stream puts the rod onto the tips and the viz lets it glow.
 
-~20 ms/frame at 1080². On 43 hand-labelled frames (`make eval`): forceps tips 4.4 px mean / 7.9 px max, shadow tips
-3.7 / 11.9 px. `FORCEPS_ANGLE` adds a colour cue for forceps as saturated as the retina (not validated).
+~25 ms/frame at 1080² (+5 ms with the alignment). On 43 hand-labelled frames (`make eval`): forceps tips 4.4 px mean /
+7.9 px max, shadow tips 3.7 / 11.9 px. `FORCEPS_ANGLE` adds a colour cue for forceps as saturated as the retina (not
+validated).
+
+Whole videos, run like live (`scripts/eval_videos.py VIDEO OUT.json [--align --exposure] [--detector ml]`, then
+`scripts/compare_runs.py REFERENCE.json RUN.json ...`), with the learned model as reference: all four tips within
+25 px in 65–83 % of the frames in which the model sees forceps and shadow (11–24 % before the alignment, the closed
+jaws and the fading). Left to do: jaws one behind the other, thin jaw shadows, other objects and their shadows.
+Off by default, no gain measured: `MOTION_PRIORS=1` (optical-flow priors for the geometry, `detector/tracking.py`)
+and `PAIRING=1` (both tip ↔ shadow pairings go to the orchestrator, which asks the stream's `POST /validate` for the
+first that is plausible in 3D; with the default calibration the two pairings are equally plausible). The stream
+reports how well the 3D explains each update (`fit` of `PUT /inputs`: residual px, or what is impossible); the
+detector viewer shows it – a large value means calibration or eye circle do not match the scene.
 
 Detector API: `GET /` · `/live.mjpg` · `/state` · `/health` · `POST /detect` · `/detect/annotated` · `/segment` ·
 `/background` · `/background/reset` · `GET/POST /config` (source + circle) · `GET /sources` · `/preview.jpg` ·

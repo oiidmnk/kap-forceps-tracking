@@ -32,7 +32,7 @@ def pair_rod_shadow(ends: np.ndarray, shadow: np.ndarray) -> np.ndarray:
 
 class _NoBackground:
     """The learned model needs no empty-retina reference; satisfies the live worker's background hooks."""
-    state, v, bgr, disc = "static", None, None, None
+    state, v, bgr, disc, aligned_v, extended, alignment, offset_px = "static", None, None, None, None, None, "unused", 0.0
 
     def reset(self): pass
     def add_sample(self, *_a, **_k): return True
@@ -55,7 +55,7 @@ class MLDetector(Detector):
         self.shadow_hold_s = shadow_hold_s
         self._offset: tuple[np.ndarray, float] | None = None
 
-    def detect(self, frame: np.ndarray, adapt: bool = False, prepared=None) -> Detection:
+    def detect(self, frame: np.ndarray, adapt: bool = False, prepared=None, priors=None) -> Detection:
         t0 = cv2.getTickCount()
         work, back = prepared or self._prepare(frame)
         pts, score = (a[0] for a in self.seg([work]))

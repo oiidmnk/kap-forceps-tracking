@@ -40,6 +40,174 @@ def test_geometry_empty_mask():
     assert not analyze(np.zeros((1080, 1080), np.uint8)).ok
 
 
+def test_geometry_keeps_distal_end_when_tool_crosses_retina():
+    mask = cv2.warpAffine(synthetic_fork(), np.float32([[1, 0, -250], [0, 1, 300]]), (1080, 1080))
+    jaws = analyze(mask)
+    assert jaws.ok, jaws.reason
+    assert abs(jaws.left_tip[0] - 50) < 8
+    assert abs(jaws.right_tip[0] - 50) < 8
+    assert abs(jaws.junction[0] - 170) < 8
+
+
+def test_geometry_ignores_long_shaft_groove():
+    mask = synthetic_fork()
+    cv2.line(mask, (480, 300), (800, 300), 0, 4)
+    jaws = analyze(mask)
+    assert jaws.ok, jaws.reason
+    assert abs(jaws.junction[0] - 420) < 8
+
+
+def closed_tool(length=500, blunt=False):
+    """A tool entering from the right that tapers to one point at (300, 300) - or is cut off bluntly there."""
+    m = np.zeros((1080, 1080), np.uint8)
+    cv2.fillConvexPoly(m, np.array([[300, 300], [420, 288], [300 + length, 280], [300 + length, 320], [420, 312]],
+                                   np.int32), 1)
+    if blunt:
+        m[:, :420] = 0
+    return m
+
+
+def test_geometry_closed_jaws_give_one_tip_for_both():
+    j = analyze(closed_tool())
+    assert j.ok and j.reason == "jaws closed" and j.junction is None
+    assert j.left_tip == j.right_tip
+    assert abs(j.left_tip[0] - 300) < 4 and abs(j.left_tip[1] - 300) < 4
+
+
+def test_geometry_blunt_end_or_lone_jaw_is_not_a_closed_tip():
+    assert not analyze(closed_tool(blunt=True)).ok
+    lone = np.zeros((1080, 1080), np.uint8)                 # one thin jaw running off to the side of a shaft
+    cv2.fillConvexPoly(lone, np.array([[420, 296], [420, 312], [900, 340], [900, 280]], np.int32), 1)
+    cv2.line(lone, (300, 250), (420, 300), 1, 5)
+    assert not analyze(lone).ok
+
+
+def retina_view(size=400, shift=(0, 0), angle=0.0, seed=7):
+    """A textured 'retina' seen through a fixed round view with a dark rim, black outside and a logo in a corner.
+    `shift`/`angle` move the retina only."""
+    rng = np.random.default_rng(seed)
+    big = cv2.GaussianBlur(rng.integers(0, 255, (size * 2, size * 2), dtype=np.uint8), (0, 0), 3)
+    big = cv2.normalize(big, None, 0, 60, cv2.NORM_MINMAX)
+    for _ in range(60):                                         # "vessels"
+        p, q = rng.integers(0, size * 2, 2), rng.integers(0, size * 2, 2)
+        cv2.line(big, tuple(map(int, p)), tuple(map(int, q)), 0, 2)
+    m = cv2.getRotationMatrix2D((size, size), angle, 1)
+    m[:, 2] += (shift[0] - size / 2, shift[1] - size / 2)
+    texture = cv2.warpAffine(big, m, (size, size)).astype(np.int32)
+    image = np.clip(np.stack((texture // 2 + 20, texture + 40, texture + 150), axis=2), 0, 255).astype(np.float32)
+    yy, xx = np.mgrid[:size, :size]
+    radius = np.hypot(xx - size / 2, yy - size / 2)
+    image *= np.clip((size * 0.47 - radius) / 25, 0, 1)[..., None]      # the rim of the view: fixed
+    image = image.astype(np.uint8)
+    cv2.putText(image, "HS", (4, size - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+    return image
+
+
+def test_aligned_background_follows_the_retina_but_not_the_view():
+    still, moved = retina_view(), retina_view(shift=(9, -6), angle=1.5)
+    v = lambda img: cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[..., 2].astype(np.float32), (0, 0), 1.5)
+    core = (slice(90, 310), slice(90, 310))
+    plain = Background(None, 400)
+    plain.set_image(still)
+    bg = Background(None, 400, align=True)
+    bg.set_image(still)
+    ref, modeled = bg.reference(moved)
+    assert modeled and bg.alignment == "aligned"
+    assert np.hypot(*(bg._warp @ [200, 200, 1] - [200 + 9, 200 - 6])) < 1.0
+    assert bg.offset_px == pytest.approx(np.hypot(9, 6), abs=1.0)
+    # The reference lies on the moved retina (a fixed one does not) ...
+    assert np.mean(np.abs(ref[core] - v(moved)[core])) < 0.4 * np.mean(np.abs(plain.reference(moved)[0][core] - v(moved)[core]))
+    # ... while the view's rim, the black outside and the logo stay where they are.
+    assert bg.disc == plain.disc
+    outside = np.hypot(*(np.mgrid[:400, :400] - 200)) > 400 * 0.47 - 15
+    assert np.allclose(ref[outside], plain.v[outside], atol=1.0)
+
+
+def test_aligned_background_extends_into_retina_that_comes_into_view():
+    bg = Background(None, 400, align=True)
+    bg.set_image(retina_view())
+    seen = int(bg._seen.sum())
+    moved = retina_view(shift=(30, 0))
+    for _ in range(12):
+        bg.reference(moved)
+        bg.adapt(moved, np.zeros((400, 400), np.uint8))
+    p = bg._pad
+    assert int(bg._seen.sum()) > seen + 2000
+    assert not bg._seen[p + 370:p + 400, p:p + 60].any()        # the logo is never taken for retina
+
+
+def test_aligned_background_falls_back_to_the_fixed_reference_when_the_retina_is_lost():
+    bg = Background(None, 400, align=True)
+    bg.set_image(retina_view())
+    other = retina_view(seed=99)
+    for _ in range(Background.MAX_MISSES + 2):
+        ref, modeled = bg.reference(other)
+    assert modeled and bg.alignment == "lost" and ref is bg.v
+
+
+def test_background_learned_while_the_retina_moves_keeps_its_vessels():
+    samples = [retina_view(shift=(i - 15, (i - 15) // 2)) for i in range(30)]
+    sharp = lambda bg: float(cv2.Laplacian(bg.v[100:300, 100:300], cv2.CV_32F).var())
+    learned = {}
+    for align in (False, True):
+        bg = Background(None, 400, align=align)
+        for sample in samples:
+            bg.add_sample(sample)
+        assert bg.state == "static"
+        learned[align] = sharp(bg)
+    assert learned[True] > 2 * learned[False]
+
+
+@pytest.mark.parametrize("align", [False, True])
+def test_what_is_taken_for_a_shadow_fades_unless_it_is_the_tool(align):
+    still = retina_view()
+    learned = still.copy()
+    cv2.circle(learned, (150, 150), 18, (60, 80, 250), -1)       # an object in view while the reference was learned
+    bg = Background(None, 400, align=align)
+    bg.set_image(learned)
+    ghost = np.zeros((400, 400), np.uint8)
+    cv2.circle(ghost, (150, 150), 26, 1, -1)                     # where it was, the retina now looks like a shadow
+    tool = np.zeros((400, 400), np.uint8)
+    cv2.rectangle(tool, (230, 230), (290, 250), 1, -1)           # the real shadow, found as the tool
+    shadowed = still.copy()
+    shadowed[230:250, 230:290] = shadowed[230:250, 230:290] * 0.6
+    v = lambda img: cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[..., 2].astype(np.float32)
+    off = lambda: float(np.mean(np.abs(bg.reference(shadowed)[0] - v(still))[140:160, 140:160]))
+    before = off()
+    for _ in range(240):
+        bg.reference(shadowed)
+        bg.adapt(shadowed, ghost | tool, tool)
+    assert off() < 0.35 * before                                 # the ghost is gone
+    ratio = v(shadowed)[235:245, 240:280] / bg.reference(shadowed)[0][235:245, 240:280]
+    assert np.median(ratio) < 0.7                                # the tool's shadow is still one
+
+
+def test_exposure_change_is_not_a_shadow():
+    still = retina_view()
+    bg = Background(None, 400, exposure=True)
+    bg.set_image(still)
+    darker = (still * 0.8).astype(np.uint8)
+    ref, _ = bg.reference(darker)
+    assert bg.gain == pytest.approx(0.8, abs=0.03)
+    ratio = cv2.cvtColor(darker, cv2.COLOR_BGR2HSV)[100:300, 100:300, 2] / ref[100:300, 100:300]
+    assert np.median(ratio) == pytest.approx(1.0, abs=0.03)
+
+
+def test_motion_prior_follows_translation_and_clears_missing_tools():
+    from detector.tracking import MotionTracker
+    from detector.pipeline import Detection, ToolPose
+    rng = np.random.default_rng(4)
+    image = rng.integers(0, 255, (200, 200, 3), dtype=np.uint8)
+    detected = Detection(ToolPose(True, left_tip=(70, 90), right_tip=(95, 90)), ToolPose(False))
+    tracker = MotionTracker()
+    tracker.update(image, detected)
+    moved = cv2.warpAffine(image, np.float32([[1, 0, 8], [0, 1, 4]]), (200, 200))
+    prediction = tracker.predict(moved)
+    assert np.allclose(prediction["forceps"], [[78, 94], [103, 94]], atol=1)
+    tracker.update(moved, Detection(ToolPose(False), ToolPose(False)))
+    assert tracker.predict(moved) == {}
+
+
 @needs_data
 def test_detects_annotated_frame():
     gt = {s["label"]: np.array(s["points"][0]) for s in json.loads(FRAME.with_suffix(".json").read_text())["shapes"]}
@@ -240,6 +408,17 @@ def test_hard_reset_discards_background(tmp_path):
     assert det.bg.state == "none" and det.bg.v is None
 
 
+def test_saved_different_source_does_not_reuse_shipped_background():
+    from detector.live import LiveWorker
+    from detector.runtime import RuntimeConfig
+    cfg = Settings(background_path=str(BG), source="old.mp4", state_path="")
+    detector = Detector(cfg)
+    runtime = RuntimeConfig("new.mp4", None)
+    worker = LiveWorker(detector, cfg, runtime)
+    worker._apply(*runtime.snapshot())
+    assert detector.bg.v is None
+
+
 def test_frames_gives_up_on_unopenable_source_when_asked_to_stop():
     import time
     from detector.sources import frames
@@ -257,3 +436,54 @@ def test_config_rejects_missing_file(tmp_path):
         assert r.status_code == 400 and "copy the video to data/video" in r.json()["detail"]
         assert client.post("/config", json={"source": "rtsp://cam/stream"}).status_code == 200
         assert client.post("/config", json={"source": "0"}).status_code == 200
+
+
+FORCEPS_POINTS = {"left_tip_px": [100.0, 100.0], "right_tip_px": [130.0, 100.0],
+                  "left_shadow_px": [200.0, 300.0], "right_shadow_px": [240.0, 300.0]}
+
+
+def test_shadow_pairing_follows_the_last_push_until_the_detector_insists():
+    from detector.live import ShadowPairing, Smoother
+    smooth, pairing = Smoother(1.0), ShadowPairing(patience=3)
+    flipped = {**FORCEPS_POINTS, "left_shadow_px": FORCEPS_POINTS["right_shadow_px"],
+               "right_shadow_px": FORCEPS_POINTS["left_shadow_px"]}
+    assert smooth(pairing(FORCEPS_POINTS, smooth)) == FORCEPS_POINTS
+    assert smooth(pairing(flipped, smooth)) == FORCEPS_POINTS          # a flip of the labels is undone
+    closed = {**FORCEPS_POINTS, "right_shadow_px": [201.0, 300.0]}
+    assert pairing(closed, Smoother(1.0)) == closed                    # nothing to compare with: as detected
+    for _ in range(3):
+        assert smooth(pairing(flipped, smooth)) == FORCEPS_POINTS
+    assert smooth(pairing(flipped, smooth)) == flipped                 # the detector keeps saying so: give way
+
+
+def test_push_offers_both_pairings_only_when_asked_and_follows_the_choice():
+    from detector.live import LiveWorker
+    from detector.runtime import RuntimeConfig
+    import dataclasses
+
+    class Client:
+        def __init__(self, selected):
+            self.sent, self.selected = [], selected
+
+        def post(self, url, json):
+            self.sent.append(json)
+            reply = {"selected": self.selected, "stream_result": {"error": None, "fit": {"residual_px": 4.0,
+                                                                                         "implausible": None}}}
+            return type("Reply", (), {"raise_for_status": lambda self: None, "json": lambda self: reply})()
+
+    base = Settings(background_path="", state_path="", orchestrator_url="http://orchestrator.test")
+    worker = LiveWorker(Detector(base), base, RuntimeConfig("", None))
+    client = Client(0)
+    worker._push(client, dict(FORCEPS_POINTS))
+    assert client.sent == [FORCEPS_POINTS] and worker.stats["fit"]["residual_px"] == 4.0
+
+    cfg = dataclasses.replace(base, pairing=True, smoothing=1.0)
+    worker = LiveWorker(Detector(cfg), cfg, RuntimeConfig("", None))
+    client = Client(1)
+    worker._push(client, dict(FORCEPS_POINTS))
+    first, second = client.sent[0]["candidates"]
+    assert first == FORCEPS_POINTS and second["left_shadow_px"] == FORCEPS_POINTS["right_shadow_px"]
+    assert worker._smooth.last["left_shadow_px"] == FORCEPS_POINTS["right_shadow_px"]   # continues from the choice
+    worker._push(client, {"rod_a_px": [1.0, 1.0], "rod_b_px": [2.0, 2.0], "rod_a_shadow_px": [3.0, 3.0],
+                          "rod_b_shadow_px": [4.0, 4.0], "rod_contact": False})
+    assert "candidates" not in client.sent[-1]                          # rod only: nothing to pair

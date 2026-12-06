@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -37,6 +38,7 @@ from tool_positions import (
     compute_rod_positions,
     compute_tool_positions,
     light_tip_position,
+    tip_plausibility,
     trocar_position,
 )
 
@@ -270,8 +272,63 @@ async def put_inputs(request: web.Request) -> web.Response:
     write_inputs(input_path, validated)
     positions, error = resilient_positions(validated)
     return web.json_response(
-        {"inputs": validated, "positions": positions, "error": error}
+        {"inputs": validated, "positions": positions, "error": error, "fit": forceps_fit(validated, positions)}
     )
+
+
+def forceps_plausibility(data: Dict[str, Any], positions: Dict[str, Any]) -> Tuple[Any, Any]:
+    """``(residual px, reason or None)`` of the reconstructed forceps tips (``tool_positions.tip_plausibility``),
+    the worse of the two; ``(None, None)`` without tips."""
+    worst: Tuple[Any, Any] = (None, None)
+    for side in ("left", "right"):
+        tip = positions.get(f"{side}_tip_forceps")
+        if tip is None:
+            return None, None
+        residual, reason = tip_plausibility(
+            positions["tip_light"], tip, _as_vec2(data[f"{side}_tip_px"]), _as_vec2(data[f"{side}_shadow_px"]),
+            _as_vec2(data["eye_center_px"]), float(data["eye_radius_px"]), float(data["eye_radius_mm"]),
+            **camera_kwargs(data),
+        )
+        if worst[0] is None or (reason is not None, residual) > (worst[1] is not None, worst[0]):
+            worst = (residual, reason)
+    return worst
+
+
+def forceps_fit(data: Dict[str, Any], positions: Dict[str, Any]) -> Any:
+    """``{"residual_px", "implausible"}`` for the reconstructed forceps (telemetry: a large residual or a reason
+    means the calibration does not explain what the detector sees), ``None`` without tips."""
+    try:
+        residual, implausible = forceps_plausibility(data, positions)
+    except Exception as exc:  # noqa: BLE001 - telemetry must never break the update
+        residual, implausible = None, str(exc)
+    if residual is None and implausible is None:
+        return None
+    if residual is not None and not math.isfinite(residual):
+        residual = None
+    return {"residual_px": residual, "implausible": implausible}
+
+
+async def validate_candidates(request: web.Request) -> web.Response:
+    """Reconstruct up to eight inputs payloads without publishing or saving any of them.
+
+    For choosing between hypotheses (e.g. the two tip <-> shadow pairings): per candidate ``valid`` (the forceps
+    could be reconstructed), ``error``, and for a valid one ``residual_px`` / ``implausible``
+    (``forceps_plausibility``).
+    """
+    payload = await request.json()
+    candidates = payload.get("candidates") if isinstance(payload, dict) else None
+    if not isinstance(candidates, list) or not 1 <= len(candidates) <= 8:
+        raise web.HTTPBadRequest(text="expected between one and eight candidates")
+    results = []
+    for candidate in candidates:
+        try:
+            data = validate_inputs(dict(candidate))
+            positions, error = resilient_positions(data)
+            fit = forceps_fit(data, positions)
+        except Exception as exc:  # noqa: BLE001 - a broken candidate is just not valid
+            fit, error = None, str(exc)
+        results.append({"valid": fit is not None, "error": error, **(fit or {"residual_px": None, "implausible": None})})
+    return web.json_response({"results": results})
 
 
 async def get_inputs(request: web.Request) -> web.Response:
@@ -365,6 +422,7 @@ def build_app(input_path: Path, interval: float) -> web.Application:
             web.get("/ws", ws_handler),
             web.get("/inputs", get_inputs),
             web.put("/inputs", put_inputs),
+            web.post("/validate", validate_candidates),
         ]
     )
     return app

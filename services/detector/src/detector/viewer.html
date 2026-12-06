@@ -59,12 +59,14 @@ summary { cursor:pointer; color:var(--muted); font-size:12px; }
 @media(max-width:850px) { .layout { grid-template-columns:1fr; } }
 </style></head><body><header class="device-header"><div class="brand"><img class="brand-logo" src="/maps-logo.png" alt="MAPS" width="34" height="34"><h1>Microforceps <span class="brand-subtitle"> / Detector</span></h1></div><nav class="service-nav" aria-label="Tracking services"><a data-service-port="8000" href="http://localhost:8000/" aria-current="page">Detector</a><a data-service-port="8090" href="http://localhost:8090/">Calibration</a><a data-service-port="8765" href="http://localhost:8765/viewer">Stream</a><a data-service-port="8080" href="http://localhost:8080/">3D Viz</a></nav></header>
 <main><div class="page-header"><span class="eyebrow">Image acquisition</span><h1>Live detection</h1><p>Forceps and shadow keypoints from the current video source.</p></div>
-<div class="layout"><section class="panel"><div class="section-heading"><h2>Annotated camera feed</h2><span class="badge">2D / Native pixels</span></div>
+<div class="layout"><section class="panel"><div class="section-heading"><h2>Annotated camera feed</h2><select id="feed-view" aria-label="Image view"><option value="live">Live keypoints</option><option value="aligned">Reference below this frame</option><option value="extended">Retina texture seen so far</option></select></div>
 <div class="preview"><img id="live-image" src="/live.mjpg" alt="Live image with forceps and shadow keypoints"><div id="preview-message" class="preview-message">Waiting for camera frames…</div></div>
 <div class="legend"><span><i style="background:cyan"></i>Left tip</span><span><i style="background:magenta"></i>Right tip</span><span><i style="background:yellow"></i>Jaw junction</span><span><i style="background:#64c69a"></i>Forceps</span><span><i style="background:#e7b75b"></i>Shadow</span></div></section>
 <aside class="panel"><h2>Tracking telemetry</h2><div id="connection" role="status" class="status">Connecting…</div>
 <div class="stats"><div class="stat"><span>Detection FPS</span><strong id="fps">—</strong></div><div class="stat"><span>Frames</span><strong id="frames">—</strong></div><div class="stat"><span>Updates sent</span><strong id="pushed">—</strong></div><div class="stat"><span>Background</span><strong id="background" style="font-size:16px">—</strong></div></div>
-<h3>Source</h3><p id="source" class="source">Waiting for source information</p><div id="push-error" role="status" class="status error"></div>
+<h3>Source</h3><p id="source" class="source">Waiting for source information</p><div id="push-error" role="status" class="status error"></div><div id="fit" role="status" class="status"></div>
+<div id="alignment-block"><h3>Background alignment</h3><div id="alignment" class="status">Waiting for reference</div></div>
+<h3>Keypoints</h3><div id="forceps-status" class="status"></div><div id="shadow-status" class="status"></div>
 <details><summary>Raw detection data</summary><pre id="s">Awaiting data</pre></details></aside></div>
 <footer class="system-footer">Detector → Calibration → Stream → 3D Viz · Only complete tip detections are forwarded.</footer></main>
 <script>
@@ -72,6 +74,12 @@ document.querySelectorAll('[data-service-port]').forEach(link => { const url = n
 const byId = id => document.getElementById(id);
 let lastFrame = null, lastAdvance = performance.now(), imageFailed = false;
 const image = byId('live-image');
+const view = byId('feed-view');
+view.addEventListener('change', () => {
+  imageFailed = false;
+  image.alt = view.value === 'live' ? 'Live image with forceps and shadow keypoints' : view.options[view.selectedIndex].text;
+  image.src = view.value === 'live' ? '/live.mjpg?retry=' + Date.now() : '/background.jpg?view=' + view.value + '&t=' + Date.now();
+});
 image.addEventListener('error', () => { imageFailed = true; });
 async function tick() {
   let delay = 500;
@@ -86,10 +94,38 @@ async function tick() {
     byId('fps').textContent = stale ? '—' : (Number.isFinite(state.fps) ? state.fps.toFixed(1) : '—');
     for (const key of ['frames','pushed','background','source']) byId(key).textContent = state[key] ?? '—';
     byId('s').textContent = stale ? 'No current detection data' : JSON.stringify(state.detection, null, 2);
-    byId('push-error').textContent = state.push_error ? 'Stream update failed: ' + state.push_error : '';
+    byId('push-error').textContent = state.push_error || '';
+    const alignment = state.background_alignment ?? 'waiting';
+    const moved = Number.isFinite(state.background_offset) ? ' · retina ' + state.background_offset.toFixed(0) + ' px from the reference' : '';
+    byId('alignment-block').hidden = alignment === 'unused';
+    for (const option of view.options) if (option.value !== 'live') option.disabled = alignment === 'unused' || alignment === 'off';
+    byId('alignment').textContent = ({
+      off: 'Off (BACKGROUND_ALIGN=0): fixed reference',
+      waiting: 'Waiting for the background reference',
+      aligned: 'Following the retina' + moved,
+      lost: 'Retina not found – using the last position',
+      'no landmarks': 'Reference has too few landmarks – fixed reference',
+    })[alignment] ?? alignment;
+    byId('alignment').className = 'status ' + (alignment === 'aligned' ? 'ok' : alignment === 'lost' ? 'error' : '');
+    const fit = stale ? null : state.fit;
+    byId('fit').textContent = !fit ? '' : fit.implausible
+      ? '3D check: ' + fit.implausible + '. Calibration or eye circle may not match this scene.'
+      : '3D fit: tip, light and shadow rays meet within ' + fit.residual_px.toFixed(0) + ' px';
+    byId('fit').className = 'status ' + (fit?.implausible ? 'error' : 'ok');
+    for (const tool of ['forceps', 'shadow']) {
+      const pose = stale ? null : state.detection?.[tool];
+      const status = byId(tool + '-status');
+      status.textContent = tool[0].toUpperCase() + tool.slice(1) + ': ' + (pose?.ok ? (pose.reason === 'jaws closed' ? 'one tip (jaws closed or one behind the other)' : pose.reason === 'held' ? 'tips held from the forceps' : 'tips detected') : pose?.reason || 'waiting');
+      status.className = 'status ' + (pose?.ok ? 'ok' : '');
+    }
     byId('preview-message').hidden = !stale;
-    byId('preview-message').textContent = 'Waiting for new camera frames…';
-    if (imageFailed && !stale) { imageFailed = false; image.src = '/live.mjpg?retry=' + Date.now(); }
+    byId('preview-message').textContent = state.source_error || state.detect_error || 'Waiting for new camera frames…';
+    if (view.value !== 'live') {
+      byId('preview-message').hidden = !imageFailed;
+      byId('preview-message').textContent = 'Waiting for background reference…';
+      imageFailed = false;
+      image.src = '/background.jpg?view=' + view.value + '&t=' + Date.now();
+    } else if (imageFailed && !stale) { imageFailed = false; image.src = '/live.mjpg?retry=' + Date.now(); }
   } catch (error) {
     delay = 5000;
     byId('connection').textContent = error.message;

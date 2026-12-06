@@ -222,10 +222,14 @@ def create_app(cfg: Settings | None = None, detector: Detector | None = None) ->
                                  "Access-Control-Expose-Headers": "X-Frame-Width, X-Frame-Height"})
 
     @app.get("/background.jpg")
-    def background_image() -> Response:
-        if detector.bg.bgr is None:
+    def background_image(view: str = "reference") -> Response:
+        if view not in ("reference", "aligned", "extended"):
+            raise HTTPException(400, "unknown background view")
+        bg = detector.bg
+        image = {"reference": bg.bgr, "aligned": bg.aligned_v, "extended": bg.extended}[view]
+        if image is None:
             raise HTTPException(404, "no background yet")
-        ok, buf = cv2.imencode(".jpg", np.clip(detector.bg.bgr, 0, 255).astype(np.uint8))
+        ok, buf = cv2.imencode(".jpg", np.clip(image, 0, 255).astype(np.uint8))
         return Response(buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.get("/autocircle")
@@ -242,7 +246,9 @@ def create_app(cfg: Settings | None = None, detector: Detector | None = None) ->
     def state() -> dict:
         live = _need_live()
         return {"detection": live.detection.as_dict() if live.detection else None, **live.stats,
-                "background": detector.bg.state, **{k: v for k, v in _config().items() if k != "background"}}
+                "background": detector.bg.state, "background_alignment": detector.bg.alignment,
+                "background_offset": round(detector.bg.offset_px, 1) if detector.bg.alignment == "aligned" else None,
+                **{k: v for k, v in _config().items() if k != "background"}}
 
     @app.get("/live.mjpg")
     def live_mjpg() -> StreamingResponse:

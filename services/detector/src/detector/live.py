@@ -9,12 +9,12 @@ import cv2
 import httpx
 import numpy as np
 
-from .background import Background
 from .config import Settings
 from .contact import RodContact
 from .pipeline import Detection, Detector, annotate
 from .runtime import RuntimeConfig
 from .sources import frames, rotate_frame
+from .tracking import MotionTracker
 
 
 class Smoother:
@@ -27,6 +27,7 @@ class Smoother:
 
     # The rod's ends are unordered: keep each (end, its shadow) pair on the side it was on in the last push.
     SWAP = (("rod_a_px", "rod_a_shadow_px"), ("rod_b_px", "rod_b_shadow_px"))
+    SHADOWS = ("left_shadow_px", "right_shadow_px")
 
     def __call__(self, pts: dict) -> dict:
         flags = {k: v for k, v in pts.items() if not isinstance(v, (list, tuple))}
@@ -46,6 +47,12 @@ class Smoother:
         self.missing = {k: n for k, n in self.missing.items() if k in out}
         self.last = out
         return {**out, **flags}
+
+    def swap_shadows(self) -> None:
+        """The other tip <-> shadow pairing was the right one (see LiveWorker._push): continue from it."""
+        a, b = self.SHADOWS
+        if self.last and a in self.last and b in self.last:
+            self.last[a], self.last[b] = self.last[b], self.last[a]
 
     def _align(self, pts: dict, last: dict) -> dict:
         (a, a_s), (b, b_s) = self.SWAP
@@ -141,6 +148,37 @@ class RodFilter:
         return {**pts, **{k: [float(v[0]), float(v[1])] for k, v in self.f.items()}}
 
 
+class ShadowPairing:
+    """Which shadow tip belongs to which jaw. The detector labels each shadow tip left/right on its own, and now and
+    then the other way round than the jaws (the shadow is the forceps seen from the light, not from the camera).
+    Keep the pairing of the last push: swap the two shadow tips when that fits the previous ones better. A pairing
+    the detector contradicts for `patience` pushes in a row gives way, so a wrong start does not stick."""
+
+    def __init__(self, patience: int = 15):
+        self.patience = patience
+        self.reset()
+
+    def reset(self) -> None:
+        self.swapped, self.against = False, 0
+
+    def __call__(self, pts: dict, smoother: Smoother) -> dict:
+        a, b = Smoother.SHADOWS
+        last = smoother.last or {}
+        if a in last and b in last:
+            d = lambda p, q: (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2
+            keep = d(pts[a], last[a]) + d(pts[b], last[b])
+            swap = d(pts[a], last[b]) + d(pts[b], last[a])
+            if min(keep, swap) < 0.25 * max(keep, swap):   # clear enough to tell (not with the jaws closed)
+                self.swapped = swap < keep
+        else:
+            self.swapped = False
+        self.against = self.against + 1 if self.swapped else 0
+        if self.against > self.patience:
+            smoother.swap_shadows()
+            self.reset()
+        return {**pts, a: pts[b], b: pts[a]} if self.swapped else pts
+
+
 class LiveWorker(threading.Thread):
     def __init__(self, detector: Detector, cfg: Settings, runtime: RuntimeConfig):
         super().__init__(daemon=True, name="live")
@@ -149,9 +187,9 @@ class LiveWorker(threading.Thread):
         self.raw: np.ndarray | None = None          # last un-normalised frame (for the circle editor)
         self.detection: Detection | None = None
         self.stats = {"fps": 0.0, "frames": 0, "pushed": 0, "push_error": None, "detect_error": None,
-                      "source_error": None}
+                      "source_error": None, "fit": None}
         self.cond = threading.Condition()
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self._smooth = Smoother(cfg.smoothing)
         self._contact = RodContact()
         self._rod_hold = RodHold()
@@ -159,9 +197,15 @@ class LiveWorker(threading.Thread):
         self._last_push = 0.0
         self._applied_version = -1
         self._applied_resets = 0
+        self._tracker = MotionTracker()
+        self._pairing = ShadowPairing()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
+        with self.cond:
+            self.cond.notify_all()
+        if self.is_alive():
+            self.join(timeout=3)
 
     # -- configuration changes -------------------------------------------------
     def _apply(self, version: int, source: str, circle) -> None:
@@ -171,12 +215,14 @@ class LiveWorker(threading.Thread):
         self.det.roi = circle
         if hard:
             self.det.bg.reset()                        # discard everything learned; relearn from the stream
-        elif not first:
+        elif not first or source != self.cfg.source or circle is not None:
             self._reset_background(source, circle)
         self._smooth.last = None
         self._contact.reset()
         self._rod_hold.reset()
         self._rod_filter.reset()
+        self._tracker.reset()
+        self._pairing.reset()
         self.stats.update(detect_error=None, source_error=None)
         with self.cond:
             self.jpeg, self.detection = None, None
@@ -186,19 +232,19 @@ class LiveWorker(threading.Thread):
         self.det.bg.reset()
         path = self.cfg.background_path
         if circle is None and source == self.cfg.source and path and Path(path).is_file():
-            self.det.bg = Background(path, self.cfg.work_size)
+            self.det.bg = self.det.new_background(path)
 
     # -- main loop ------------------------------------------------------------
     def run(self) -> None:
         client = httpx.Client(timeout=2.0) if self.cfg.orchestrator_url else None
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             version, source, circle = self.rt.snapshot()
             if not source:
                 time.sleep(0.3)
                 continue
             self._apply(version, source, circle)
             gen = frames(source, self.cfg.source_loop, self.cfg.source_realtime,
-                         should_stop=lambda: self._stop.is_set() or self.rt.version != version,
+                         should_stop=lambda: self._stop_event.is_set() or self.rt.version != version,
                          on_error=lambda msg: self.stats.update(source_error=msg))
             try:
                 self._consume(gen, version, client)
@@ -209,7 +255,7 @@ class LiveWorker(threading.Thread):
         cfg = self.cfg
         t_fps, n_fps, last_boot = time.monotonic(), 0, 0.0
         for frame in gen:
-            if self._stop.is_set() or self.rt.version != version:
+            if self._stop_event.is_set() or self.rt.version != version:
                 return
             if cfg.rotate:
                 frame = rotate_frame(frame, cfg.rotate)     # circle editor, autocircle and preview see the turned image
@@ -223,7 +269,12 @@ class LiveWorker(threading.Thread):
                     last_boot = now
                     self.det.bg.add_sample(work)
             try:
-                d = self.det.detect(frame, adapt=True, prepared=prepared)
+                if not cfg.motion_priors:
+                    d = self.det.detect(frame, adapt=True, prepared=prepared)
+                else:                                      # where the tips went since the last frame (optical flow)
+                    view = work if self.det.roi is not None else frame
+                    d = self.det.detect(frame, adapt=True, prepared=prepared, priors=self._tracker.predict(view))
+                    self._tracker.update(view, d)
             except Exception as exc:  # noqa: BLE001 - one bad frame must not kill the live loop
                 self.stats["detect_error"] = repr(exc)[:200]
                 continue
@@ -243,12 +294,30 @@ class LiveWorker(threading.Thread):
             if client and pts and time.monotonic() - self._last_push >= 1.0 / cfg.push_hz:
                 self._last_push = time.monotonic()
                 try:
-                    r = client.post(f"{cfg.orchestrator_url.rstrip('/')}/api/manual-points", json=self._smooth(pts))
-                    r.raise_for_status()
+                    self._push(client, pts)
                     self.stats["pushed"] += 1
-                    self.stats["push_error"] = None
                 except Exception as exc:  # noqa: BLE001 - keep streaming when the orchestrator is down
                     self.stats["push_error"] = str(exc)[:200]
+
+    def _push(self, client, pts: dict) -> None:
+        """Smoothed points -> orchestrator. With the forceps, both tip <-> shadow pairings are offered (the one
+        that continues the last push first); the orchestrator keeps the first that is possible in 3D."""
+        url = f"{self.cfg.orchestrator_url.rstrip('/')}/api/manual-points"
+        paired = self.cfg.pairing and all(k in pts for k in Smoother.SHADOWS)
+        if paired:
+            pts = self._pairing(pts, self._smooth)
+        pts = self._smooth(pts)
+        if not paired:
+            r = client.post(url, json=pts)
+        else:
+            a, b = Smoother.SHADOWS
+            r = client.post(url, json={"candidates": [pts, {**pts, a: pts[b], b: pts[a]}]})
+        r.raise_for_status()
+        reply = r.json()
+        if paired and reply.get("selected") == 1:
+            self._smooth.swap_shadows()
+        result = reply.get("stream_result") or {}
+        self.stats.update(push_error=result.get("error"), fit=result.get("fit"))   # fit: how well the 3D explains it
 
     def raw_jpeg(self, max_side: int = 1280) -> tuple[bytes, tuple[int, int]] | None:
         frame = self.raw
@@ -262,7 +331,7 @@ class LiveWorker(threading.Thread):
 
     def mjpeg(self):
         last = -1
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             with self.cond:
                 self.cond.wait_for(lambda: self.stats["frames"] != last, timeout=2.0)
                 jpg, last = self.jpeg, self.stats["frames"]

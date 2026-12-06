@@ -314,6 +314,60 @@ def reconstruct_tip_perspective(
     return _add3(light_tip, _scale3(a, s))
 
 
+def tip_plausibility(
+    light_tip: Vec3,
+    tip: Vec3,
+    tip_px: Vec2,
+    shadow_px: Vec2,
+    eye_center_px: Vec2,
+    eye_radius_px: float,
+    eye_radius_mm: float = 1.0,
+    camera_focal_r: Optional[float] = None,
+    camera_pp_r: Vec2 = (0.0, 0.0),
+    camera_center_mm: Optional[Vec3] = None,
+) -> Tuple[float, Optional[str]]:
+    """How well a reconstructed tip explains what was seen: ``(residual px, reason or None)``.
+
+    The reconstruction always returns the best point on the light -> shadow
+    line, also when no point of it fits. The residual is the distance in the
+    image between that point and the detected tip (0 when the three rays
+    meet). ``reason`` names what is physically impossible: the tip outside
+    the eye, not between the light and its shadow, or the rays missing each
+    other by more than detection noise (wrong tip <-> shadow pairing, a false
+    detection, or a calibration that does not match the scene - the check
+    cannot tell which). Works for both camera models.
+    """
+    if camera_focal_r is None:
+        shadow = shadow_point_on_retina(shadow_px, eye_center_px, eye_radius_px)
+        seen = (eye_center_px[0] + tip[0] * eye_radius_px, eye_center_px[1] + tip[1] * eye_radius_px)
+    else:
+        if camera_center_mm is None:
+            raise ValueError("camera_focal_r needs camera_center_mm")
+        camera = _scale3(camera_center_mm, 1.0 / eye_radius_mm)
+        shadow = shadow_point_on_retina_perspective(
+            shadow_px, eye_center_px, eye_radius_px, camera, camera_focal_r, camera_pp_r
+        )
+        rel = _sub3(tip, camera)
+        if rel[2] <= 0.0:
+            return float("inf"), "tip is behind the camera"
+        seen = (
+            eye_center_px[0] + eye_radius_px * (camera_focal_r * rel[0] / rel[2] + camera_pp_r[0]),
+            eye_center_px[1] + eye_radius_px * (camera_focal_r * rel[1] / rel[2] + camera_pp_r[1]),
+        )
+    residual = math.hypot(seen[0] - tip_px[0], seen[1] - tip_px[1])
+    line = _sub3(shadow, light_tip)
+    along = _dot3(_sub3(tip, light_tip), line) / max(_dot3(line, line), 1e-18)
+    if not math.isfinite(residual) or not math.isfinite(along):
+        return float("inf"), "tip could not be reconstructed"
+    if _norm3(tip) > 1.03:
+        return residual, "tip is outside the eye"
+    if not -0.03 <= along <= 1.03:
+        return residual, "tip is not between the light and its shadow"
+    if residual > max(8.0, 0.04 * eye_radius_px):
+        return residual, f"tip, light and shadow rays miss each other by {residual:.0f} px"
+    return residual, None
+
+
 def jaw_meeting_point(
     trocar_forceps: Vec3, left_tip: Vec3, right_tip: Vec3, jaw_length: float
 ) -> Vec3:
