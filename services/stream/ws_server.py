@@ -37,6 +37,7 @@ from aiohttp import web
 from tool_positions import (
     compute_rod_positions,
     compute_tool_positions,
+    shadow_point_on_rod,
     light_tip_position,
     tip_plausibility,
     trocar_position,
@@ -106,9 +107,12 @@ def _as_vec2(value: Any) -> Vec2:
     return (float(value[0]), float(value[1]))
 
 
-def compute_positions(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Run the reconstruction on a validated inputs dict."""
+def compute_positions(data: Dict[str, Any], shadows_3d: Tuple[Any, Any] = (None, None)) -> Dict[str, Any]:
+    """Run the reconstruction on a validated inputs dict. ``shadows_3d``: where the left / right shadow is in space
+    when it is not on the retina (``shadows_on_rod``)."""
     positions = compute_tool_positions(
+        left_shadow_3d=shadows_3d[0],
+        right_shadow_3d=shadows_3d[1],
         light_rot_up=float(data["light_rot_up"]),
         light_rot_clock=float(data["light_rot_clock"]),
         light_depth_mm=float(data["light_depth_mm"]),
@@ -149,6 +153,25 @@ def rod_positions(data: Dict[str, Any]) -> Dict[str, Any]:
         **camera_kwargs(data),
     )
     return {key: [value[0], value[1], value[2]] for key, value in positions.items()}
+
+
+def shadows_on_rod(data: Dict[str, Any], rod: Dict[str, Any]) -> Tuple[Any, Any]:
+    """For the left and the right forceps shadow: the point of the rod it lies on, or None when it is on the retina
+    (no rod, or the camera ray through the shadow pixel passes the rod). ``rod_aspect`` (length / thickness of the
+    rod, default 7.5) is an optional input."""
+    if rod.get("rod_a") is None or rod.get("rod_b") is None:
+        return None, None
+    return tuple(
+        shadow_point_on_rod(
+            _as_vec2(data[key]), tuple(rod["rod_a"]), tuple(rod["rod_b"]),
+            eye_center_px=_as_vec2(data["eye_center_px"]),
+            eye_radius_px=float(data["eye_radius_px"]),
+            eye_radius_mm=float(data["eye_radius_mm"]),
+            rod_aspect=float(data.get("rod_aspect") or 7.5),
+            **camera_kwargs(data),
+        ) if data.get(key) is not None else None
+        for key in ("left_shadow_px", "right_shadow_px")
+    )
 
 
 def snap_rod_to_forceps(positions: Dict[str, Any]) -> None:
@@ -230,19 +253,33 @@ def resilient_positions(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Any]:
     trocars/light are still returned (tips ``None``) alongside the error text,
     so the stream degrades gracefully instead of returning a 500. The rod is
     reconstructed independently: a bad rod never removes the forceps.
+
+    A forceps shadow that lies on the rod is a point of the rod, not of the
+    retina behind it (``shadow_on_rod`` in the result says so): the tip that
+    casts it is reconstructed through that point.
     """
+    rod, rod_error = {"rod_a": None, "rod_b": None}, None
     try:
-        positions, error = compute_positions(data), None
+        rod = rod_positions(data)
+    except Exception as exc:  # noqa: BLE001 - keep the forceps
+        rod_error = f"rod: {exc}"
+    on_rod = (None, None)
+    try:
+        on_rod = shadows_on_rod(data, rod)
+    except Exception:  # noqa: BLE001 - then the shadows are taken to be on the retina
+        pass
+    try:
+        positions, error = compute_positions(data, on_rod), None
     except Exception as exc:  # noqa: BLE001 - degrade to anchors, report the reason
+        on_rod = (None, None)
         try:
             positions, error = anchor_positions(data), str(exc)
         except Exception as anchor_exc:  # noqa: BLE001
             return {}, f"{exc}; anchors failed: {anchor_exc}"
-    try:
-        positions.update(rod_positions(data))
-    except Exception as exc:  # noqa: BLE001 - keep the forceps
-        positions.update({"rod_a": None, "rod_b": None})
-        error = f"rod: {exc}" if error is None else f"{error}; rod: {exc}"
+    positions.update(rod)
+    positions["shadow_on_rod"] = any(p is not None for p in on_rod)
+    if rod_error is not None:
+        error = rod_error if error is None else f"{error}; {rod_error}"
     contact = bool(data.get("rod_contact")) and positions["rod_a"] is not None \
         and positions.get("left_tip_forceps") is not None
     if contact:

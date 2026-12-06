@@ -119,7 +119,10 @@ and eye roll. API: `GET/PUT /api/calibration`, `POST /api/apply-calibration`, `G
    tips. The learned segmenter also pushes the **rod** (both ends + the shadow each casts): a rod-only frame keeps the
    last forceps pose, a lost rod is held (`live.RodHold`), a resting one steadied (`live.RodFilter`). The stream
    reconstructs each rod end like a forceps tip, with the same camera. Contact is decided in the image
-   (`detector/contact.py`); on contact the stream puts the rod onto the tips and the viz lets it glow.
+   (`detector/contact.py`); on contact the stream puts the rod onto the tips and the viz lets it glow. A forceps shadow
+   that lies on the rod (the camera ray through the shadow pixel meets the rod, a capsule `rod_aspect` = 7.5 times as
+   long as thick) is a point of the rod, not of the retina behind it: the tip is reconstructed through that point
+   (`tool_positions.shadow_point_on_rod`, `shadow_on_rod` in the positions).
 
 ~25 ms/frame at 1080² (+5 ms with the alignment). On 43 hand-labelled frames (`make eval`): forceps tips 4.4 px mean /
 7.9 px max, shadow tips 3.7 / 11.9 px. `FORCEPS_ANGLE` adds a colour cue for forceps as saturated as the retina (not

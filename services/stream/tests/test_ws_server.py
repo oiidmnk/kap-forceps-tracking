@@ -211,3 +211,79 @@ def test_camera_distance_defaults_to_the_orthographic_camera():
     far, _ = resilient_positions(dict(data, camera_distance=1e6))     # a very distant pinhole is orthographic
     for key in ("left_tip_forceps", "right_tip_forceps", "rod_a", "rod_b"):
         assert _norm3(_sub3(far[key], ortho[key])) < 1e-4
+
+
+def _scene_with_a_shadow_on_the_rod(camera_distance=0.0):
+    """A rod floating above the retina and forceps tips between the light and the rod: their shadows fall onto the
+    rod. Everything is projected from 3D, so the reconstruction has an exact answer."""
+    import math
+    from tool_positions import _add3, _scale3, _sub3, _normalize3, light_tip_position, ray_hits_capsule
+
+    d = dict(VALID_INPUTS, eye_center_px=[540.0, 540.0], eye_radius_px=540.0)
+    if camera_distance:
+        d["camera_distance"] = camera_distance
+    light = light_tip_position(d["light_rot_up"], d["light_rot_clock"], d["light_depth_mm"] / d["eye_radius_mm"])
+
+    def px(p):
+        k = (1.0 + camera_distance) / (p[2] + camera_distance) if camera_distance else 1.0
+        return [540.0 + 540.0 * k * p[0], 540.0 + 540.0 * k * p[1]]
+
+    def on_retina(p):                       # the shadow of p on the unit sphere's far side
+        u = _normalize3(_sub3(p, light))
+        b = sum(x * y for x, y in zip(light, u))
+        return _add3(light, _scale3(u, -b + math.sqrt(b * b - (sum(x * x for x in light) - 1.0))))
+
+    rod_a, rod_b = (-0.15, 0.10, 0.70), (0.25, 0.16, 0.72)
+    length = math.dist(rod_a, rod_b)
+    radius, u = length / 15.0, _normalize3(_sub3(rod_b, rod_a))
+    cap_a, cap_b = _add3(rod_a, _scale3(u, radius)), _sub3(rod_b, _scale3(u, radius))
+    d.update(rod_a_px=px(rod_a), rod_a_shadow_px=px(on_retina(rod_a)),
+             rod_b_px=px(rod_b), rod_b_shadow_px=px(on_retina(rod_b)))
+    tips = {}
+    for side, along in (("left", 0.45), ("right", 0.55)):
+        target = _add3(rod_a, _scale3(_sub3(rod_b, rod_a), along))          # a point of the rod's axis
+        tip = _add3(light, _scale3(_sub3(target, light), 0.8))              # the tip: 80 % of the way to it
+        ray = _normalize3(_sub3(tip, light))
+        shadow = _add3(light, _scale3(ray, ray_hits_capsule(light, ray, cap_a, cap_b, radius)))
+        tips[side] = tip
+        d[f"{side}_tip_px"], d[f"{side}_shadow_px"] = px(tip), px(shadow)
+    return d, tips
+
+
+def test_a_shadow_on_the_rod_is_a_point_of_the_rod():
+    import math
+    from ws_server import resilient_positions
+
+    for camera_distance in (0.0, 3.0):
+        data, tips = _scene_with_a_shadow_on_the_rod(camera_distance)
+        positions, error = resilient_positions(dict(data))
+        assert error is None and positions["shadow_on_rod"] is True
+        for side in ("left", "right"):
+            assert math.dist(positions[f"{side}_tip_forceps"], tips[side]) < 1e-6
+        # taken for a shadow on the retina (no rod given), the same pixels put the tips somewhere else
+        no_rod = {k: v for k, v in data.items() if not k.startswith("rod_")}
+        positions, error = resilient_positions(no_rod)
+        assert positions["shadow_on_rod"] is False
+        assert math.dist(positions["left_tip_forceps"], tips["left"]) > 0.02
+
+
+def test_a_shadow_beside_the_rod_stays_on_the_retina():
+    from ws_server import resilient_positions
+
+    data = dict(VALID_INPUTS, rod_a_px=[20.0, 240.0], rod_a_shadow_px=[60.0, 200.0],
+                rod_b_px=[60.0, 250.0], rod_b_shadow_px=[100.0, 210.0])
+    with_rod, error = resilient_positions(dict(data))
+    without, _ = resilient_positions(dict(VALID_INPUTS))
+    assert error is None and with_rod["shadow_on_rod"] is False
+    assert with_rod["left_tip_forceps"] == without["left_tip_forceps"]
+
+
+def test_ray_hits_capsule():
+    from tool_positions import ray_hits_capsule
+
+    a, b = (0.0, 0.0, 5.0), (4.0, 0.0, 5.0)
+    assert abs(ray_hits_capsule((2.0, 0.0, 0.0), (0.0, 0.0, 1.0), a, b, 1.0) - 4.0) < 1e-12      # the cylinder
+    assert abs(ray_hits_capsule((-0.6, 0.0, 0.0), (0.0, 0.0, 1.0), a, b, 1.0) - 4.2) < 1e-12     # the cap
+    assert ray_hits_capsule((2.0, 1.5, 0.0), (0.0, 0.0, 1.0), a, b, 1.0) is None                 # beside it
+    assert ray_hits_capsule((-1.5, 0.0, 0.0), (0.0, 0.0, 1.0), a, b, 1.0) is None                # past the end
+    assert ray_hits_capsule((2.0, 0.0, 9.0), (0.0, 0.0, 1.0), a, b, 1.0) is None                 # behind the ray

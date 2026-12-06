@@ -224,8 +224,12 @@ def reconstruct_tip_from_shadow(
     shadow_px: Vec2,
     eye_center_px: Vec2,
     eye_radius_px: float,
+    shadow_3d: Optional[Vec3] = None,
 ) -> Vec3:
     """Recover the 3D position of a tool tip from its shadow.
+
+    ``shadow_3d``: where the shadow is in space when it does not lie on the
+    retina (e.g. on the rod, see ``shadow_point_on_rod``).
 
     The tip lies on the ray from the light tip through the shadow point on
     the retina. Its 2D microscope-image position fixes how far along that
@@ -233,7 +237,8 @@ def reconstruct_tip_from_shadow(
     since the ray's own image-plane projection is a single line and the
     observed tip offset only constrains that 2D component).
     """
-    shadow_3d = shadow_point_on_retina(shadow_px, eye_center_px, eye_radius_px)
+    if shadow_3d is None:
+        shadow_3d = shadow_point_on_retina(shadow_px, eye_center_px, eye_radius_px)
     ray_dir = _sub3(shadow_3d, light_tip)
 
     tip_xy = pixel_to_normalized(tip_px, eye_center_px, eye_radius_px)
@@ -289,6 +294,7 @@ def reconstruct_tip_perspective(
     camera_center: Vec3,
     focal_r: float,
     pp_r: Vec2,
+    shadow_3d: Optional[Vec3] = None,
 ) -> Vec3:
     """Recover the 3D tip with a perspective camera.
 
@@ -297,9 +303,10 @@ def reconstruct_tip_perspective(
     closest to it (the two lines rarely intersect exactly because of
     detection noise).
     """
-    shadow_3d = shadow_point_on_retina_perspective(
-        shadow_px, eye_center_px, eye_radius_px, camera_center, focal_r, pp_r
-    )
+    if shadow_3d is None:
+        shadow_3d = shadow_point_on_retina_perspective(
+            shadow_px, eye_center_px, eye_radius_px, camera_center, focal_r, pp_r
+        )
     a = _sub3(shadow_3d, light_tip)
     e = camera_ray(tip_px, eye_center_px, eye_radius_px, focal_r, pp_r)
     w = _sub3(light_tip, camera_center)
@@ -400,13 +407,14 @@ def _tip_reconstructor(
     camera_focal_r: Optional[float],
     camera_pp_r: Vec2,
     camera_center_mm: Optional[Vec3],
-) -> Callable[[Vec2, Vec2], Vec3]:
-    """(point px, its shadow px) -> 3D point, with the orthographic camera
-    or, given ``camera_focal_r``, the perspective one."""
+) -> Callable[..., Vec3]:
+    """(point px, its shadow px[, the shadow's 3D point if not on the retina])
+    -> 3D point, with the orthographic camera or, given ``camera_focal_r``,
+    the perspective one."""
     if camera_focal_r is None:
-        def reconstruct(tip_px: Vec2, shadow_px: Vec2) -> Vec3:
+        def reconstruct(tip_px: Vec2, shadow_px: Vec2, shadow_3d: Optional[Vec3] = None) -> Vec3:
             return reconstruct_tip_from_shadow(
-                tip_light, tip_px, shadow_px, eye_center_px, eye_radius_px
+                tip_light, tip_px, shadow_px, eye_center_px, eye_radius_px, shadow_3d
             )
         return reconstruct
 
@@ -414,12 +422,85 @@ def _tip_reconstructor(
         raise ValueError("camera_focal_r needs camera_center_mm")
     camera_center = _scale3(camera_center_mm, 1.0 / eye_radius_mm)
 
-    def reconstruct_perspective(tip_px: Vec2, shadow_px: Vec2) -> Vec3:
+    def reconstruct_perspective(tip_px: Vec2, shadow_px: Vec2, shadow_3d: Optional[Vec3] = None) -> Vec3:
         return reconstruct_tip_perspective(
             tip_light, tip_px, shadow_px, eye_center_px, eye_radius_px,
-            camera_center, camera_focal_r, camera_pp_r,
+            camera_center, camera_focal_r, camera_pp_r, shadow_3d,
         )
     return reconstruct_perspective
+
+
+def ray_hits_capsule(
+    origin: Vec3, direction: Vec3, a: Vec3, b: Vec3, radius: float
+) -> Optional[float]:
+    """Distance along the ray (unit ``direction``) to the capsule of all
+    points within ``radius`` of the segment a-b, or None if it misses."""
+    hits = []
+
+    def sphere(c: Vec3) -> None:
+        w = _sub3(origin, c)
+        bq = _dot3(w, direction)
+        disc = bq * bq - (_dot3(w, w) - radius * radius)
+        if disc >= 0.0:
+            hits.append(-bq - math.sqrt(disc))
+
+    axis = _sub3(b, a)
+    length = _norm3(axis)
+    if length > 1e-12:
+        u = _scale3(axis, 1.0 / length)
+        w = _sub3(origin, a)
+        d_perp = _sub3(direction, _scale3(u, _dot3(direction, u)))
+        w_perp = _sub3(w, _scale3(u, _dot3(w, u)))
+        aq, bq = _dot3(d_perp, d_perp), _dot3(w_perp, d_perp)
+        disc = bq * bq - aq * (_dot3(w_perp, w_perp) - radius * radius)
+        if aq > 1e-12 and disc >= 0.0:
+            t = (-bq - math.sqrt(disc)) / aq
+            if 0.0 <= _dot3(_add3(w, _scale3(direction, t)), u) <= length:
+                hits.append(t)
+    sphere(a)
+    sphere(b)
+    hits = [t for t in hits if t >= 0.0]
+    return min(hits) if hits else None
+
+
+def shadow_point_on_rod(
+    shadow_px: Vec2,
+    rod_a: Vec3,
+    rod_b: Vec3,
+    eye_center_px: Vec2,
+    eye_radius_px: float,
+    eye_radius_mm: float = 1.0,
+    rod_aspect: float = 7.5,
+    camera_focal_r: Optional[float] = None,
+    camera_pp_r: Vec2 = (0.0, 0.0),
+    camera_center_mm: Optional[Vec3] = None,
+) -> Optional[Vec3]:
+    """Where a shadow pixel lies in space if what is seen there is the rod.
+
+    A shadow that falls onto the rod is nearer to the light than the retina
+    behind it; taking it for a point of the retina puts the tip that casts
+    it too deep. The rod is the capsule between its reconstructed ends
+    ``rod_a``/``rod_b`` (normalized frame), ``rod_aspect`` times as long as
+    it is thick. Returns the point where the camera ray through the pixel
+    meets the rod, or None if it passes the rod (the shadow is on the
+    retina).
+    """
+    length = _norm3(_sub3(rod_b, rod_a))
+    radius = length / (2.0 * rod_aspect)
+    if radius <= 0.0:
+        return None
+    u = _scale3(_sub3(rod_b, rod_a), 1.0 / length)
+    a, b = _add3(rod_a, _scale3(u, radius)), _sub3(rod_b, _scale3(u, radius))   # the ends are the caps' poles
+    if camera_focal_r is None:
+        x, y = pixel_to_normalized(shadow_px, eye_center_px, eye_radius_px)
+        origin, direction = (x, y, -10.0), (0.0, 0.0, 1.0)
+    else:
+        if camera_center_mm is None:
+            raise ValueError("camera_focal_r needs camera_center_mm")
+        origin = _scale3(camera_center_mm, 1.0 / eye_radius_mm)
+        direction = camera_ray(shadow_px, eye_center_px, eye_radius_px, camera_focal_r, camera_pp_r)
+    t = ray_hits_capsule(origin, direction, a, b, radius)
+    return None if t is None else _add3(origin, _scale3(direction, t))
 
 
 # ---------------------------------------------------------------------------
@@ -445,6 +526,8 @@ def compute_tool_positions(
     camera_focal_r: Optional[float] = None,
     camera_pp_r: Vec2 = (0.0, 0.0),
     camera_center_mm: Optional[Vec3] = None,
+    left_shadow_3d: Optional[Vec3] = None,
+    right_shadow_3d: Optional[Vec3] = None,
 ) -> Dict[str, Vec3]:
     """Reconstruct all tool positions in the normalized eye frame.
 
@@ -480,6 +563,9 @@ def compute_tool_positions(
         length and principal-point offset in eye-circle radii, camera
         centre in the eye frame in millimeters. Without ``camera_focal_r``
         the orthographic model is used.
+    left_shadow_3d, right_shadow_3d:
+        Where a tip's shadow is in space when it does not lie on the retina
+        (``shadow_point_on_rod``); None = on the retina.
 
     Returns
     -------
@@ -503,8 +589,8 @@ def compute_tool_positions(
         camera_focal_r, camera_pp_r, camera_center_mm,
     )
 
-    left_tip_forceps = reconstruct(left_tip_px, left_shadow_px)
-    right_tip_forceps = reconstruct(right_tip_px, right_shadow_px)
+    left_tip_forceps = reconstruct(left_tip_px, left_shadow_px, left_shadow_3d)
+    right_tip_forceps = reconstruct(right_tip_px, right_shadow_px, right_shadow_3d)
 
     jaw_meet_forceps = jaw_meeting_point(
         trocar_forceps, left_tip_forceps, right_tip_forceps, jaw_length
