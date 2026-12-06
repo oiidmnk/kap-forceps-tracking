@@ -10,7 +10,7 @@ from detector.config import Settings
 from detector.pipeline import Detection, Detector, RodPose, ToolPose
 
 from .infer import Segmenter
-from .picking import Picker
+from .picking import SURE, Picker
 
 TOOLS = (("forceps", ("left_tip", "right_tip")), ("shadow", ("left_tip", "right_tip")))
 
@@ -45,19 +45,21 @@ class _NoBackground:
 class MLDetector(Detector):
     def __init__(self, ckpt: str, cfg=None, device: str | None = None, min_score: float = 0.3,
                  shadow_min_score: float = 0.1, rod_min_score: float = 0.3, rod_shadow_min_score: float = 0.2,
-                 shadow_hold_s: float = 1.0, pick: bool = True):
+                 shadow_hold_s: float = 1.0, pick: bool = True, light: bool = True):
         super().__init__(cfg or Settings(background_path=""))
         self.bg = _NoBackground()
         self.seg = Segmenter(ckpt, device, min_score)
         # Choose the tips among the heatmap peaks (plausible geometry, no jumps, hidden tips placed) instead of
         # taking each channel's strongest peak: see picking.py.
-        self.picker = Picker(min_score, shadow_min_score) if pick else None
+        # light: it also learns where the light is and drops uncertain shadow tips that are off their jaw's ray.
+        self.picker = Picker(min_score, shadow_min_score, light=light) if pick else None
         self.shadow_min = shadow_min_score         # low confidence != wrong position for shadow tips (measured), see README
         self.rod_min, self.rod_shadow_min = rod_min_score, rod_shadow_min_score
         # The forceps shadow vanishes for a moment when it runs into the rod's shadow (grasping): keep the last
         # tip -> shadow offset for this long instead of dropping the forceps (reported with reason "held").
         self.shadow_hold_s = shadow_hold_s
         self._offset: tuple[np.ndarray, float] | None = None
+        self._picked_roi = None
 
     def detect(self, frame: np.ndarray, adapt: bool = False, prepared=None, priors=None) -> Detection:
         t0 = cv2.getTickCount()
@@ -67,6 +69,9 @@ class MLDetector(Detector):
             poses = self._strongest(pts, score, back)
         else:
             pts, score, pxy, psc = (a[0] for a in self.seg.peaks([work]))
+            if self.roi != self._picked_roi:            # another eye circle: other pixels, the light is elsewhere
+                self.picker.reset()
+                self._picked_roi = self.roi
             # only the live stream (adapt) has a previous frame; a single image is picked without memory
             picker = self.picker if adapt else Picker(self.seg.min_score, self.shadow_min)
             poses = self._picked(picker, pts, score, pxy, psc, back, work.shape[0])
@@ -95,8 +100,11 @@ class MLDetector(Detector):
         """The tips the picker chooses among the peaks (it works in px of a 1080 px frame)."""
         u = 1080.0 / side
         jn = len(score) > 4
+        lines = ()
+        if len(score) >= 10 and score[6:10].min() >= SURE:
+            lines = zip(pts[6:8] * u, pair_rod_shadow(pts[6:8] * u, pts[8:10] * u))   # a certain rod: its ends' rays
         got = picker((pxy[0] * u, psc[0], pxy[1] * u, psc[1]), (pxy[2] * u, psc[2], pxy[3] * u, psc[3]),
-                          pts[4] * u if jn else None, float(score[4]) if jn else 0.0)
+                     pts[4] * u if jn else None, float(score[4]) if jn else 0.0, lines)
         poses = []
         for t, (_, keys) in enumerate(TOOLS):
             p = {}

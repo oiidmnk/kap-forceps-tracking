@@ -16,7 +16,8 @@ Env: `MLSEG_CKPT`, `MLSEG_DEVICE` (cuda/mps/cpu, auto), `MLSEG_MIN_SCORE` (defau
 `MLSEG_SHADOW_MIN_SCORE` (default 0.1: shadow tips - low confidence there still means an accurate position, measured),
 `MLSEG_ROD_MIN_SCORE` (0.3) / `MLSEG_ROD_SHADOW_MIN_SCORE` (0.2) for the rod, `MLSEG_SHADOW_HOLD_S` (1.0: forceps tips seen but
 not their shadow -> keep the last tip-to-shadow offset this long, reported as shadow reason `held`, thin rings in the live
-view), `MLSEG_PICK` (1; 0 = each channel's strongest peak as before, see below). Speed: ~10 ms/frame on GPU,
+view), `MLSEG_PICK` (1; 0 = each channel's strongest peak as before, see below), `MLSEG_LIGHT` (1; 0 = picking without the
+light's rays, see below). Speed: ~10 ms/frame on GPU,
 ~500 ms on CPU (768 px input).
 
 ## Picking the tips among the peaks (`picking.py`)
@@ -35,7 +36,7 @@ three strongest peaks of the four tip channels together and takes the most plaus
   shadow still shows both (under the tool, where its shadow says). Not when the jaws open along the tool (one above the
   other: their shadows can coincide) or the visible shadow tip is uncertain (< 0.2).
 
-It never reports less than the strongest peaks alone would. Whole videos, run like live (`scripts/eval_videos.py
+Apart from the light's rays (next section) it never reports less than the strongest peaks alone would. Whole videos, run like live (`scripts/eval_videos.py
 --detector ml [--no-pick]`), rod-capable weights r4b (published as v2, what `make weights` fetches):
 
 | | strongest peak | picked |
@@ -50,7 +51,55 @@ The earlier v1 weights (no rod channels, `make weights V=v1`) gain more, having 
 switches 772 -> 312; rod video 77.4 -> 91.2 %, 684 -> 258; the 14 hand-labelled frames 79 / 89 -> 89 / 100 %. Picked,
 both weights are level on the forceps video; r4b stays ahead where there is a rod (and only r4b finds the rod).
 No measurable cost (16.2 -> 16.3 ms per frame including decoding the peaks). A single image (`/detect`) is picked
-without memory; only the live stream remembers the previous frame.
+without memory; only the live stream remembers the previous frame. (The rod video is the long rod clip from its
+frame 878 on - one recording, not two.)
+
+### The light's rays (`picking.Light`)
+A shadow lies on the line from the light through the point that casts it, whatever the height of the point and the
+shape of the retina. In the image, all lines tip -> shadow therefore meet in one point, the image of the light (outside
+the frame or not). Measured on the three recordings, with one point per recording fitted to the certain forceps tips
+and their shadows: half of the shadow tips are within 1.2 deg of their ray (container video 0.3 deg), and so are the
+rod's shadow ends (1.2 deg, 90 % within 4.5), which were not used for the fit. One common direction (a far away
+light) misses by 7-9 deg. The point is not the same in every recording and moves a little when the lamp does.
+
+Why it matters: on rod footage 14 % of the reported forceps shadow tips were more than 8 deg off their ray, most of
+them uncertain peaks (score < 0.3) sitting on the end of the *rod's* shadow - stable for seconds, so they never showed
+up as jumps. `Light` learns the point while running (the last 1500 certain lines tip -> shadow and rod end -> rod
+shadow end, the worst fifth not trusted, refitted every 15 frames, forgotten when the eye circle changes) and the
+picker uses it in three places:
+
+* among the peaks, a shadow off its jaw's ray is less likely (no say when one spot stands for two tips: one of them is
+  hidden then and the spot is only the other one's);
+* a shadow tip below 0.5 that is off its jaw's ray is dropped (tolerance 8 deg plus what 6 px of position noise and the
+  spread of the fit allow; the uncertain ones split there: within ~8 deg or 16+ deg away). Certain ones stay, right or
+  wrong - the lamp may have moved, and they are what the point is learned from;
+* one visible shadow spot for two open jaws belongs to the jaw on whose ray it lies.
+
+Until 60 certain lines were seen, and wherever the lines seen so far do not tell the direction, nothing changes.
+
+| r4b, picked | without the rays | with |
+|---|---|---|
+| reported shadow tips > 8 deg off their ray (one point per recording, fitted offline): rod video | 14.0 % | 6.3 % |
+| ... forceps video (no rod) | 8.1 % | 5.2 % |
+| forceps shadow tips on a rod shadow end and off the ray, rod video | 455 | 14 |
+| shadow tips jumping > 25 px off their track: forceps video / rod video / long rod clip | 46 / 134 / 153 | 29 / 65 / 73 |
+| 14 hand-labelled frames not trained on: shadow tips within 10 / 25 px | 86 / 96 % | 89 / 100 % |
+| forceps found: forceps video / rod video / long rod clip | 86.6 / 94.2 / 91.0 % | 86.6 / 94.2 / 91.1 % |
+| forceps with a shadow (seen, placed or held): same | 93.9 / 98.9 / 97.7 % | 93.0 / 98.1 / 95.6 % |
+| container video | | unchanged |
+
+The price is the last but one row: a dropped shadow is first held (last tip -> shadow offset, 1 s) and then missing,
+where there was a wrong one before. Of 16 changed frames looked at on the rod video, 7 were clearly better (off the
+rod's shadow end, second prong found, left/right the right way round), 8 much the same and 1 worse (a weak but about
+right tip dropped where the forceps shadow runs into the rod's). No measurable cost (~15 ms per frame either way).
+Tried and not kept: accepting weak shadow peaks (0.03-0.3) just because they lie on the ray - in frames where the
+shadow is only held, a third have such a peak, but as often on bare retina or the rod's shadow as on the shadow tip.
+
+What is left is mostly not the picker's to fix (rod video, r4b): the forceps are lost in 5.8 % of the frames, nearly
+all with the tips behind the rod or outside the view; in 30 % the shadow is not seen but held, a few frames at a time
+(255 stretches, median 4 frames, 8 of them run out) - at the rim of the view, where it falls outside, and where the
+tool is high above the retina and its shadow wide and blurred, which the net scores 0.03-0.07. The latter needs
+labelled frames of that kind, not post-processing.
 
 ## Train (GPU server)
 ```bash

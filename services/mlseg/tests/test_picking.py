@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from mlseg.picking import Picker, pick
+from mlseg.picking import Light, Picker, pick
 
 # A tool pointing to -x: junction right of the tips, the left jaw below (image y down) the right one, jaws open
 # across the tool. The light throws the shadows 150 px right / 100 px up, 1.15 x enlarged.
@@ -124,6 +124,78 @@ def test_left_is_left_of_the_heading():
     assert near(got.xy[0], LEFT) and near(got.xy[1], RIGHT)
     got = pick(swapped, (*ch(), *ch()), JUNCTION, sure=False)
     assert near(got.xy[0], RIGHT) and near(got.xy[1], LEFT)
+
+
+LIGHT = (-500.0, 1266.67)              # where the lines LEFT -> SH_LEFT and RIGHT -> SH_RIGHT meet
+
+
+def shadow_of(p, mu=1.15):
+    return LIGHT[0] + mu * (p[0] - LIGHT[0]), LIGHT[1] + mu * (p[1] - LIGHT[1])
+
+
+def lit(light: Light, wrong: int = 0):
+    """Show the light tips all over the frame with their shadows (and some that are not their shadows)."""
+    rng = np.random.default_rng(0)
+    for i, p in enumerate(rng.uniform(150, 950, (200, 2))):
+        q = np.add(shadow_of(p, rng.uniform(1.08, 1.3)), rng.normal(0, 2, 2))
+        light.add(p, q + (0, 150) if i < wrong else q)
+    light.step()
+    return light
+
+
+def test_the_light_is_where_the_lines_meet():
+    light = Light()
+    assert light.point is None and light.off(LEFT, SH_LEFT) == 0        # nothing known: nothing is off
+    lit(light, wrong=30)
+    assert near(light.point, LIGHT, 25)
+    assert light.off(LEFT, SH_LEFT) < 0.5 and light.off(RIGHT, SH_RIGHT) < 0.5
+    assert light.off(LEFT, (SH_LEFT[0], SH_LEFT[1] + 80)) > 1           # 26 deg off the ray
+    assert light.off(LEFT, np.subtract(LEFT, np.subtract(SH_LEFT, LEFT))) > 1   # towards the light: no shadow
+    assert light.off(LEFT, (LEFT[0] + 8, LEFT[1] + 5)) == 0             # right at the tip: no direction to judge
+    assert light.off(np.array([LEFT, RIGHT])[:, None], np.array([SH_LEFT, SH_RIGHT])[None]).shape == (2, 2)
+
+
+def test_parallel_lines_have_no_meeting_point():
+    light = Light()
+    for x in np.linspace(100, 900, 80):
+        light.add((x, 500.0), (x + 100.0, 400.0))
+    light.step()
+    assert light.point is None
+
+
+def test_an_uncertain_shadow_off_its_ray_is_another_shadow():
+    wrong = lambda s: (*ch(((650.0, 603.0), s)), *ch(((650.0, 557.0), s)))  # e.g. the end of the rod's shadow
+    picker = Picker()
+    lit(picker.light)
+    got = picker(TIPS, wrong(0.2), JUNCTION)
+    assert got.xy[2] is None and got.xy[3] is None and near(got.xy[0], LEFT) and near(got.xy[1], RIGHT)
+    got = picker(TIPS, wrong(0.9), JUNCTION)                            # certain: believed, the lamp may have moved
+    assert near(got.xy[2], (650.0, 603.0)) and near(got.xy[3], (650.0, 557.0))
+    got = picker(TIPS, (*ch((SH_LEFT, 0.2)), *ch((SH_RIGHT, 0.2))), JUNCTION)   # uncertain but on the ray
+    assert near(got.xy[2], SH_LEFT) and near(got.xy[3], SH_RIGHT)
+    for unlit in (Picker(), Picker(light=False)):                       # light unknown / not used: as before
+        got = unlit(TIPS, wrong(0.2), JUNCTION)
+        assert near(got.xy[2], (650.0, 603.0)) and near(got.xy[3], (650.0, 557.0))
+
+
+def test_the_ray_tells_whose_shadow_a_spot_is():
+    # the channels would give the one visible shadow spot to the left jaw; it lies on the right jaw's ray
+    picker = Picker()
+    lit(picker.light)
+    got = picker(TIPS, (*ch((SH_RIGHT, 0.9)), *ch((SH_RIGHT, 0.6))), JUNCTION)
+    assert got.inferred == (2,) and near(got.xy[3], SH_RIGHT) and near(got.xy[2], SH_LEFT)
+
+
+def test_the_picker_learns_the_light_from_what_it_sees():
+    picker = Picker()
+    rng = np.random.default_rng(1)
+    for _ in range(80):
+        c = rng.uniform(250, 850, 2)
+        l, r = c + (0, 20), c - (0, 20)
+        picker((*ch((l, 0.95)), *ch((r, 0.95))), (*ch((shadow_of(l), 0.9)), *ch((shadow_of(r), 0.9))), c + (100, 0))
+    assert near(picker.light.point, LIGHT, 25)
+    picker.reset()
+    assert picker.light.point is None
 
 
 def test_peaks_of_a_heatmap():
