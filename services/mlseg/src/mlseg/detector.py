@@ -10,6 +10,7 @@ from detector.config import Settings
 from detector.pipeline import Detection, Detector, RodPose, ToolPose
 
 from .infer import Segmenter
+from .picking import Picker
 
 TOOLS = (("forceps", ("left_tip", "right_tip")), ("shadow", ("left_tip", "right_tip")))
 
@@ -44,10 +45,13 @@ class _NoBackground:
 class MLDetector(Detector):
     def __init__(self, ckpt: str, cfg=None, device: str | None = None, min_score: float = 0.3,
                  shadow_min_score: float = 0.1, rod_min_score: float = 0.3, rod_shadow_min_score: float = 0.2,
-                 shadow_hold_s: float = 1.0):
+                 shadow_hold_s: float = 1.0, pick: bool = True):
         super().__init__(cfg or Settings(background_path=""))
         self.bg = _NoBackground()
         self.seg = Segmenter(ckpt, device, min_score)
+        # Choose the tips among the heatmap peaks (plausible geometry, no jumps, hidden tips placed) instead of
+        # taking each channel's strongest peak: see picking.py.
+        self.picker = Picker(min_score, shadow_min_score) if pick else None
         self.shadow_min = shadow_min_score         # low confidence != wrong position for shadow tips (measured), see README
         self.rod_min, self.rod_shadow_min = rod_min_score, rod_shadow_min_score
         # The forceps shadow vanishes for a moment when it runs into the rod's shadow (grasping): keep the last
@@ -58,7 +62,23 @@ class MLDetector(Detector):
     def detect(self, frame: np.ndarray, adapt: bool = False, prepared=None, priors=None) -> Detection:
         t0 = cv2.getTickCount()
         work, back = prepared or self._prepare(frame)
-        pts, score = (a[0] for a in self.seg([work]))
+        if self.picker is None:
+            pts, score = (a[0] for a in self.seg([work]))
+            poses = self._strongest(pts, score, back)
+        else:
+            pts, score, pxy, psc = (a[0] for a in self.seg.peaks([work]))
+            # only the live stream (adapt) has a previous frame; a single image is picked without memory
+            picker = self.picker if adapt else Picker(self.seg.min_score, self.shadow_min)
+            poses = self._picked(picker, pts, score, pxy, psc, back, work.shape[0])
+        poses[1] = self._hold_shadow(poses[0], poses[1])
+        rod = self._rod(pts, score, back) if len(score) >= 10 else None
+        self.view = work if self.roi is not None else frame
+        size = work.shape[1::-1] if self.roi is not None else frame.shape[1::-1]
+        ms = (cv2.getTickCount() - t0) / cv2.getTickFrequency() * 1000
+        return Detection(poses[0], poses[1], size, "learned", ms, rod)
+
+    def _strongest(self, pts, score, back) -> list[MLToolPose]:
+        """Each channel's strongest peak, if it passes the threshold."""
         poses = []
         for t, (_, keys) in enumerate(TOOLS):
             p = {}
@@ -68,20 +88,39 @@ class MLDetector(Detector):
                 sc[k] = float(score[i])
                 if score[i] >= (self.shadow_min if t else self.seg.min_score):
                     p[k] = tuple(float(v) for v in back(pts[i]))
-            jn = None
-            if len(score) > 4:                              # 6-channel model: junction channel 4 (forceps) / 5 (shadow)
-                sc["junction"] = float(score[4 + t])
-                if score[4 + t] >= (self.shadow_min if t else self.seg.min_score) and len(p) == 2:
-                    jn = tuple(float(v) for v in back(pts[4 + t]))
-            ok = len(p) == 2
-            poses.append(MLToolPose(ok, "" if ok else ("tool not visible" if not p else "one jaw tip missing"),
-                                    p.get("left_tip"), p.get("right_tip"), jn, sc))
-        poses[1] = self._hold_shadow(poses[0], poses[1])
-        rod = self._rod(pts, score, back) if len(score) >= 10 else None
-        self.view = work if self.roi is not None else frame
-        size = work.shape[1::-1] if self.roi is not None else frame.shape[1::-1]
-        ms = (cv2.getTickCount() - t0) / cv2.getTickFrequency() * 1000
-        return Detection(poses[0], poses[1], size, "learned", ms, rod)
+            poses.append(self._pose(t, p, sc, pts, score, back))
+        return poses
+
+    def _picked(self, picker: Picker, pts, score, pxy, psc, back, side: int) -> list[MLToolPose]:
+        """The tips the picker chooses among the peaks (it works in px of a 1080 px frame)."""
+        u = 1080.0 / side
+        jn = len(score) > 4
+        got = picker((pxy[0] * u, psc[0], pxy[1] * u, psc[1]), (pxy[2] * u, psc[2], pxy[3] * u, psc[3]),
+                          pts[4] * u if jn else None, float(score[4]) if jn else 0.0)
+        poses = []
+        for t, (_, keys) in enumerate(TOOLS):
+            p = {}
+            sc = {}
+            for j, k in enumerate(keys):
+                i = 2 * t + j
+                sc[k] = float(got.score[i]) if got.xy[i] is not None else float(score[i])
+                if got.xy[i] is not None:
+                    p[k] = tuple(float(v) for v in back(np.asarray(got.xy[i]) / u))
+            pose = self._pose(t, p, sc, pts, score, back)
+            if pose.ok and any(i // 2 == t for i in got.inferred):
+                pose.reason = "inferred"
+            poses.append(pose)
+        return poses
+
+    def _pose(self, t: int, p: dict, sc: dict, pts, score, back) -> MLToolPose:
+        jn = None
+        if len(score) > 4:                              # 6-channel model: junction channel 4 (forceps) / 5 (shadow)
+            sc["junction"] = float(score[4 + t])
+            if score[4 + t] >= (self.shadow_min if t else self.seg.min_score) and len(p) == 2:
+                jn = tuple(float(v) for v in back(pts[4 + t]))
+        ok = len(p) == 2
+        return MLToolPose(ok, "" if ok else ("tool not visible" if not p else "one jaw tip missing"),
+                          p.get("left_tip"), p.get("right_tip"), jn, sc)
 
     def _hold_shadow(self, forceps: MLToolPose, shadow: MLToolPose) -> MLToolPose:
         now = time.monotonic()

@@ -16,8 +16,39 @@ Env: `MLSEG_CKPT`, `MLSEG_DEVICE` (cuda/mps/cpu, auto), `MLSEG_MIN_SCORE` (defau
 `MLSEG_SHADOW_MIN_SCORE` (default 0.1: shadow tips - low confidence there still means an accurate position, measured),
 `MLSEG_ROD_MIN_SCORE` (0.3) / `MLSEG_ROD_SHADOW_MIN_SCORE` (0.2) for the rod, `MLSEG_SHADOW_HOLD_S` (1.0: forceps tips seen but
 not their shadow -> keep the last tip-to-shadow offset this long, reported as shadow reason `held`, thin rings in the live
-view). Speed: ~10 ms/frame on GPU,
+view), `MLSEG_PICK` (1; 0 = each channel's strongest peak as before, see below). Speed: ~10 ms/frame on GPU,
 ~500 ms on CPU (768 px input).
+
+## Picking the tips among the peaks (`picking.py`)
+The net has one heatmap per keypoint, and taking each one's strongest peak fails in a typical way: the left and the
+right channel fire on the same jaw (or the same shadow prong) and the other one is only the second peak of one of them
+- on the hard hand-labelled frames of the forceps video that is the usual 35 px error. `Picker` therefore looks at the
+three strongest peaks of the four tip channels together and takes the most plausible picture:
+
+* every strong peak wants an explanation (two strong spots are two tips, whatever channel they are in);
+* the shadows of jaws that open across the tool are the jaws' gap apart, 0.9-1.5 x enlarged (measured on all videos:
+  parallel within a few degrees) - a weak shadow peak exactly there counts, a stronger one elsewhere does not;
+* left is left of the heading (junction -> tips), and nothing jumps: a fading tip that stays where it was is kept
+  (down to 0.1 / 0.05 for shadows), the last tips break ties;
+* a hidden tip is placed from the other three points and reported with reason `inferred`: the shadow tip behind the
+  tool or inside another shadow (jaws' gap away from the visible one), and the jaw behind the other jaw when the
+  shadow still shows both (under the tool, where its shadow says). Not when the jaws open along the tool (one above the
+  other: their shadows can coincide) or the visible shadow tip is uncertain (< 0.2).
+
+It never reports less than the strongest peaks alone would. Whole videos, run like live (`scripts/eval_videos.py
+--detector ml [--no-pick]`), rod-capable weights r4b:
+
+| | strongest peak | picked |
+|---|---|---|
+| forceps video, 14 hard hand-labelled frames not trained on: shadow tips within 10 / 25 px | 79 / 86 % | 89 / 100 % |
+| forceps video: shadow tips jumping > 25 px off their track | 95 frames | 46 |
+| rod video: forceps found, on/off switches | 89.9 %, 310 | 94.2 %, 136 |
+| long rod clip: forceps found, on/off switches | 86.4 %, 388 | 91.0 %, 174 |
+| container video (easy) | unchanged | unchanged |
+
+With the published v1 weights (no rod channels) on the long rod clip: forceps found 73.6 -> 88.2 %, switches 772 -> 312.
+No measurable cost (16.2 -> 16.3 ms per frame including decoding the peaks). A single image (`/detect`) is picked
+without memory; only the live stream remembers the previous frame.
 
 ## Train (GPU server)
 ```bash

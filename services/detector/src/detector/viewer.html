@@ -115,7 +115,7 @@ async function tick() {
     for (const tool of ['forceps', 'shadow']) {
       const pose = stale ? null : state.detection?.[tool];
       const status = byId(tool + '-status');
-      status.textContent = tool[0].toUpperCase() + tool.slice(1) + ': ' + (pose?.ok ? (pose.reason === 'jaws closed' ? 'one tip (jaws closed or one behind the other)' : pose.reason === 'held' ? 'tips held from the forceps' : 'tips detected') : pose?.reason || 'waiting');
+      status.textContent = tool[0].toUpperCase() + tool.slice(1) + ': ' + (pose?.ok ? (pose.reason === 'jaws closed' ? 'one tip (jaws closed or one behind the other)' : pose.reason === 'held' ? 'tips held from the forceps' : pose.reason === 'inferred' ? 'one tip hidden, placed from the others' : 'tips detected') : pose?.reason || 'waiting');
       status.className = 'status ' + (pose?.ok ? 'ok' : '');
     }
     byId('preview-message').hidden = !stale;

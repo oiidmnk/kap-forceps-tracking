@@ -59,6 +59,23 @@ def decode(logits: torch.Tensor, win: int = 3):
     return out, score
 
 
+def peaks(logits: torch.Tensor, k: int = 3, nms: int = 5, win: int = 3):
+    """logits [B,C,H,W] -> the k strongest peaks of every channel, at least `nms` heatmap px apart: xy [B,C,k,2]
+    (heatmap px, sub-pixel centroid as decode()), score [B,C,k] (0 where a channel has fewer peaks)."""
+    p = torch.sigmoid(logits.float())
+    W = p.shape[-1]
+    top = F.max_pool2d(p, 2 * nms + 1, 1, nms)
+    score, idx = torch.where(p == top, p, torch.zeros_like(p)).flatten(2).topk(k, -1)
+    py, px = idx // W, idx % W
+    r = torch.arange(2 * win + 1, device=p.device)
+    b, c = torch.meshgrid(torch.arange(p.shape[0], device=p.device), torch.arange(p.shape[1], device=p.device), indexing="ij")
+    patch = F.pad(p, (win, win, win, win))[b[..., None, None, None], c[..., None, None, None],
+                                           py[..., None, None] + r[:, None], px[..., None, None] + r[None, :]]
+    w = patch.sum((-1, -2)).clamp_min(1e-6)
+    ys = (r - win).float()
+    return torch.stack([px + (patch.sum(-2) * ys).sum(-1) / w, py + (patch.sum(-1) * ys).sum(-1) / w], -1), score
+
+
 def decode_rows(logits: torch.Tensor, nms: int = 6):
     """logits [B,C,H,W] -> per label row: xy [B,R,2] (heatmap px), score [B,R]. Single-point channels give their
     peak; a rod channel gives its two strongest peaks at least `nms` heatmap px apart (unordered)."""

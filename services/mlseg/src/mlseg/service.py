@@ -17,7 +17,8 @@ def create_app(ckpt: str | None = None, cfg: Settings | None = None):
                      shadow_min_score=float(os.environ.get("MLSEG_SHADOW_MIN_SCORE") or 0.1),
                      rod_min_score=float(os.environ.get("MLSEG_ROD_MIN_SCORE") or 0.3),
                      rod_shadow_min_score=float(os.environ.get("MLSEG_ROD_SHADOW_MIN_SCORE") or 0.2),
-                     shadow_hold_s=float(os.environ.get("MLSEG_SHADOW_HOLD_S") or 1.0))
+                     shadow_hold_s=float(os.environ.get("MLSEG_SHADOW_HOLD_S") or 1.0),
+                     pick=os.environ.get("MLSEG_PICK", "1") != "0")
     app = create_detector_app(cfg, det)
     app.title = "Forceps Segmenter (learned)"
     return app

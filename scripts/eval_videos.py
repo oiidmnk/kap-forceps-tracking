@@ -2,6 +2,7 @@
 adapted while running) and write what it found per frame as JSON. Compare runs with scripts/compare_runs.py.
 
     eval_videos.py VIDEO OUT.json [--detector classic|ml] [--align] [--exposure] [--priors] [--background PNG]
+                   [--ckpt PT] [--no-pick]
 """
 import argparse
 import json
@@ -17,6 +18,7 @@ ap.add_argument("--background", default="", help="background image; default: lea
 ap.add_argument("--align", action="store_true")
 ap.add_argument("--exposure", action="store_true")
 ap.add_argument("--priors", action="store_true")
+ap.add_argument("--no-pick", action="store_true", help="learned detector: each channel's strongest peak, no picking")
 ap.add_argument("--start", type=int, default=0)
 ap.add_argument("--frames", type=int, default=0, help="stop after this many frames (0 = all)")
 a = ap.parse_args()
@@ -31,7 +33,7 @@ cv2.setNumThreads(2)
 cfg = Settings()
 if a.detector == "ml":
     from mlseg.detector import MLDetector
-    det = MLDetector(a.ckpt, cfg)
+    det = MLDetector(a.ckpt, cfg, pick=not a.no_pick)
 else:
     from detector.pipeline import Detector
     det = Detector(cfg)
