@@ -1,6 +1,6 @@
 PY := .venv/bin/python
 
-.PHONY: setup test eval up down logs live-cam live-url sim-eval render background ml-live ml-cam cams circle calibration ml-down classic weights publish-weights
+.PHONY: setup test eval up down logs live-cam live-url sim-eval render background ml-live ml-cam cams circle calibration ml-down classic weights publish-weights publish-tracker
 CAM ?= 0
 SIM ?= TestRuns/mapskap1_2026-10-22_11-00-43+0200_forcepstraining_lev1/mapskap1_2026-10-22_11-00-43+0200_forcepstraining_lev1.mp4
 ROT ?= 0
@@ -28,10 +28,13 @@ live-url:         ## URL=rtsp://... or http://... MJPEG
 	VIDEO_DIR="$(CURDIR)/data/video" DETECTOR_STATE=.detector_state.json SOURCE=$(URL) BACKGROUND_PATH= ORCHESTRATOR_URL=http://localhost:8090 .venv/bin/uvicorn detector.service:app --port 8001
 services/mlseg/weights/last.pt:
 	scripts/fetch_model.sh
-weights:          ## fetch the latest (or V=<version>) model weights from musicanalyzer.cc
+weights:          ## fetch the latest (or V=<version>) model weights and the height tracker's from musicanalyzer.cc
 	scripts/fetch_model.sh $(V)
+	scripts/fetch_model.sh --tracker
 publish-weights:  ## publish services/mlseg/weights/last.pt as a new version: make publish-weights V=v3 M="note"
 	scripts/publish_model.sh $(if $(V),-v $(V)) $(if $(M),-m "$(M)")
+publish-tracker:  ## publish services/mlseg/weights/tracker.pt (height tracker) as a new version of its own: make publish-tracker V=t2 M="note"
+	scripts/publish_model.sh --tracker $(if $(V),-v $(V)) $(if $(M),-m "$(M)")
 ml-live: services/mlseg/weights/last.pt  ## learned segmenter, native (uses the Apple GPU via MPS) on :8002; SOURCE=file|url|cam idx, PUSH=1 to feed the orchestrator
 	test -d .venv-ml || (/opt/homebrew/bin/python3.14 -m venv .venv-ml && .venv-ml/bin/pip install -q torch torchvision timm opencv-python-headless numpy fastapi httpx "uvicorn[standard]" python-multipart)
 	VIDEO_DIR="$(CURDIR)/data/video" PYTHONPATH=services/mlseg/src:services/detector/src MLSEG_CKPT=services/mlseg/weights/last.pt DETECTOR_STATE=.segmenter_state.json \

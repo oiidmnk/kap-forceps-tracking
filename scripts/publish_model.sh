@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 # Publish a weights file as a new immutable version on the shared SSH host.
-#   scripts/publish_model.sh [weights.pt] [-v VERSION] [-m "note / metrics"]
+#   scripts/publish_model.sh [weights.pt] [-v VERSION] [-m "note / metrics"] [--tracker]
+#   --tracker: the height tracker's weights (tracker.pt), with versions and a `latest` of their own in $MODEL_DIR/tracker
 # Layout on the host:  $MODEL_DIR/<version>/{model.pt,manifest.json}  and  $MODEL_DIR/latest -> <version>
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/model_common.sh
 
-WEIGHTS=services/mlseg/weights/last.pt
+WEIGHTS=
 VERSION="v$(date +%Y%m%d-%H%M)"
 NOTE=""
+TRACKER=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -v) VERSION="$2"; shift 2 ;;
     -m) NOTE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+    --tracker) TRACKER=1; shift ;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
     *) WEIGHTS="$1"; shift ;;
   esac
 done
+if [ -n "$TRACKER" ]; then MODEL_DIR="$MODEL_DIR/tracker"; fi
+: "${WEIGHTS:=services/mlseg/weights/$([ -n "$TRACKER" ] && echo tracker || echo last).pt}"
 [ -f "$WEIGHTS" ] || { echo "no such file: $WEIGHTS" >&2; exit 1; }
 
 SHA=$(sha256_of "$WEIGHTS")

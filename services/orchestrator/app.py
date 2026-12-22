@@ -13,7 +13,7 @@ from typing import Any
 import cv2
 import httpx
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -230,6 +230,14 @@ def stream_calibration(calibration: dict[str, Any], detector_config: dict[str, A
     out["camera_focal_r"] = focal / r
     out["camera_pp_r"] = [(px - cx) / r, (py - cy) / r]
     return out
+
+
+EYE_FIT_KEYS = ("light_rot_up", "light_rot_clock", "light_aim_tilt", "light_aim_clock", "forceps_rot_up", "forceps_rot_clock",
+                "camera_center_mm", "camera_pp_r")       # what a turned / shifted eye changes
+
+
+def same_circle(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool:
+    return bool(a and b) and all(a.get(k) == b.get(k) for k in ("cx", "cy", "r"))
 
 
 class OrientationCheck:
@@ -612,12 +620,19 @@ def create_app(
     service.state.segmentation_transport = segmentation_transport
     service.state.stream_transport = stream_transport
     service.state.orientation = OrientationCheck()
+    service.state.eye_fit = None                # where the eye sits today, found by the height tracker (see put_eye_fit)
 
     async def to_stream(calibration: dict[str, Any]) -> dict[str, Any]:
         config = None
         if "camera_focal_px" in calibration:
             config = await get_detector_config(service.state.segmentation_url, service.state.segmentation_transport)
-        return stream_calibration(calibration, config)
+        inputs = stream_calibration(calibration, config)
+        return eye_fit(inputs, (config or {}).get("circle")) or inputs
+
+    def eye_fit(inputs: dict[str, Any], circle: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The tracker's fit, as long as it was made from exactly this calibration and eye circle."""
+        fit = service.state.eye_fit
+        return fit["inputs"] if fit and fit["base"] == inputs and same_circle(fit["circle"], circle) else None
 
     @service.get("/")
     async def index(request: Request):
@@ -678,7 +693,29 @@ def create_app(
             config = await get_detector_config(service.state.segmentation_url, service.state.segmentation_transport)
         except OrchestratorError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"inputs": stream_calibration(calibration, config), "circle": config.get("circle")}
+        inputs = stream_calibration(calibration, config)
+        return {"inputs": inputs, "circle": config.get("circle"), "fitted": eye_fit(inputs, config.get("circle"))}
+
+    @service.put("/api/stream-calibration/eye")
+    async def put_eye_fit(payload: dict[str, Any] | None = Body(None)) -> dict[str, Any]:
+        """The height tracker found where the eye sits today: {base, circle, inputs}; null: back to the saved calibration.
+        Only for this session and only as long as calibration and eye circle stay the same; nothing is saved."""
+        if payload is None:
+            service.state.eye_fit = None
+            return {"fitted": False}
+        now = await get_stream_calibration()
+        try:
+            base, inputs = payload["base"], payload["inputs"]
+            if base != now["inputs"] or not same_circle(payload["circle"], now["circle"]):
+                raise HTTPException(status_code=409, detail="made from another calibration or eye circle")
+            new = {k: inputs[k] for k in EYE_FIT_KEYS}
+            flat = [x for v in new.values() for x in (v if isinstance(v, list) else [v])]
+            if [len(new["camera_center_mm"]), len(new["camera_pp_r"])] != [3, 2] or not all(math.isfinite(x) for x in flat):
+                raise ValueError("not finite")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"not a usable fit: {exc}") from exc
+        service.state.eye_fit = {"base": base, "circle": payload["circle"], "inputs": {**base, **new}}
+        return {"fitted": True}
 
     @service.post("/api/apply-calibration")
     async def apply_calibration() -> dict[str, Any]:

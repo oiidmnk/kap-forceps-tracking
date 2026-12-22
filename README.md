@@ -50,8 +50,9 @@ stops and the live view says "image upside down", [details](docs/3d.md#image-ups
 of the last session. Docker/OrbStack must be running. Stop with Ctrl+C and `make ml-down`.
 
 `TRACKER=1`, or *Height tracker (experimental)* in the orchestrator's source panel, takes the height from the whole forceps
-shadow and follows it over time; off by default. It needs `services/mlseg/weights/tracker.pt` and a calibration measured
-for the session (`CAL=<json>`): with the default one it mostly shows no height above 3 mm
+shadow and follows it over time; off by default. It needs `services/mlseg/weights/tracker.pt` (`make weights`). After switching it on, move the
+forceps around for about a minute: it first finds how the eye sits under the microscope (the state next to the switch counts);
+until then everything works as without it
 ([details](services/mlseg/README.md#height-tracker-live-off-by-default)).
 
 Without a capture card: `make up` runs the classical detector on `data/video/forceps_lev1.mp4` in a loop.

@@ -14,19 +14,31 @@ from .detector import MLDetector
 
 
 def follow_calibration(det: MLDetector, orchestrator_url: str, every_s: float = 2.0) -> None:
-    """Keep the height tracker's calibration equal to the one the orchestrator hands to the stream."""
+    """Keep the height tracker's calibration equal to the one the orchestrator hands to the stream. Where the eye sits today
+    (found by the tracker) goes to the orchestrator first and comes back from there, so that both use the same."""
     url = f"{orchestrator_url.rstrip('/')}/api/stream-calibration"
 
     def loop():
         with httpx.Client(timeout=5.0) as client:
+            sent = ...                                  # so that a fit left over from before is cleared, too
             while True:
+                fit = det.eye_fit if det.tracker_on else None
+                if fit is not sent:
+                    try:
+                        body = fit and {"base": fit["base"], "circle": dict(zip(("cx", "cy", "r"), fit["circle"])), "inputs": fit["inputs"]}
+                        r = client.put(f"{url}/eye", json=body)
+                        if r.status_code != 409:        # 409: calibration or circle have changed, this fit is history
+                            r.raise_for_status()
+                        sent = fit
+                    except (httpx.HTTPError, ValueError):
+                        pass
                 if det.tracker_on:
                     try:
                         r = client.get(url)
                         r.raise_for_status()
                         got = r.json()
                         c = got.get("circle")
-                        det.set_calibration(got["inputs"], (c["cx"], c["cy"], c["r"]) if c else None)
+                        det.set_calibration(got["inputs"], (c["cx"], c["cy"], c["r"]) if c else None, got.get("fitted"))
                     except (httpx.HTTPError, ValueError, KeyError):
                         pass                        # orchestrator away: the last one stays valid for its eye circle
                 threading.Event().wait(every_s)

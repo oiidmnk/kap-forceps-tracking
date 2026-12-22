@@ -75,3 +75,25 @@ def test_computed_shadows_are_marked_for_the_stream(tmp_path):
     assert published[-1]["shadow_on_retina"] is True
     push(RIGHT_WAY)
     assert "shadow_on_retina" not in published[-1]
+
+
+def test_the_eye_found_by_the_tracker_reaches_the_stream_and_ends_with_its_calibration(tmp_path):
+    push, published = make(tmp_path)
+    client = push.__closure__[0].cell_contents
+    now = client.get("/api/stream-calibration").json()
+    assert now["fitted"] is None
+    fit = {"base": now["inputs"], "circle": now["circle"], "inputs": {**now["inputs"], "camera_center_mm": [0.5, 0.2, -21.9], "eye_radius_mm": 99}}
+    url = "/api/stream-calibration/eye"
+    assert client.put(url, json=fit).status_code == 200
+    push(RIGHT_WAY)
+    assert published[-1]["camera_center_mm"] == [0.5, 0.2, -21.9] and published[-1]["eye_radius_mm"] == CALIBRATION["eye_radius_mm"]
+    got = client.get("/api/stream-calibration").json()
+    assert got["inputs"] == now["inputs"] and got["fitted"]["camera_center_mm"] == [0.5, 0.2, -21.9]
+    assert client.put(url, json={**fit, "circle": {"cx": 1, "cy": 2, "r": 3}}).status_code == 409
+    assert client.put(url, json={**fit, "inputs": {**fit["inputs"], "camera_pp_r": [0.1]}}).status_code == 400
+    client.put("/api/calibration", json={**client.get("/api/calibration").json(), "light_depth_mm": 2.0})
+    push(RIGHT_WAY)                                                 # another calibration: the fit no longer counts
+    assert published[-1]["camera_center_mm"] == CALIBRATION["camera_center_mm"]
+    client.put("/api/calibration", json=CALIBRATION)
+    client.put(url, json=None)                                      # tracker off
+    assert client.get("/api/stream-calibration").json()["fitted"] is None

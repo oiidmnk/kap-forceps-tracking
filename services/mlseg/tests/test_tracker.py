@@ -96,6 +96,9 @@ def test_the_shadow_it_reports_gives_the_same_height_in_the_stream():
     assert abs(got.height - height) < 0.15
 
 
+NOTHING = np.zeros((8, 2)), np.zeros(8)
+
+
 class Net:
     logits = None
 
@@ -105,6 +108,7 @@ def detector(monkeypatch, logits=None):
     det.roi, det.picker = (540.0, 540.0, 540.0), object()
     det.tracker, det.tracker_seg, det.tracker_on = HeightTracker(PARAMS), Net(), False
     det._calibration = det._calibrated = None
+    det._collector, det._fitting, det._every_other, det.eye_fit, det._offset, det.shadow_hold_s = None, False, False, None, None, 0.5
     det._tracker_state = ""
     clock = [0.0]
     monkeypatch.setattr(md.time, "monotonic", lambda: clock[0])
@@ -127,7 +131,7 @@ def test_off_by_default_and_only_with_the_calibration_of_this_circle(monkeypatch
 
 def test_no_height_rather_than_the_picked_shadow(monkeypatch):
     det, clock = detector(monkeypatch)
-    det.set_calibration(CAL, det.roi)
+    det.set_calibration(CAL, det.roi, CAL)                  # today's fit is there
     det.set_tracker(True)
     assert det._tracker_ready()
     forceps = MLToolPose(True, "", *map(tuple, TIPS))
@@ -136,7 +140,7 @@ def test_no_height_rather_than_the_picked_shadow(monkeypatch):
         det.tracker_seg.logits = logits[None]
         for _ in range(40):
             clock[0] += 1 / 30
-            out = det._track(forceps, shadow, 1080)
+            out = det._track(forceps, shadow, 1080, *NOTHING)
         assert out.ok is ok
     pts = Detection(forceps, MLToolPose(True, "tracked", (1.0, 2.0), (3.0, 4.0))).orchestrator_points()
     assert pts["shadow_on_retina"] is True
@@ -153,5 +157,100 @@ def test_upside_down_image_is_left_to_the_orchestrators_check(monkeypatch):
     det.tracker_seg.logits = scene(det.tracker, 4.0)[0][None]
     for _ in range(40):
         clock[0] += 1 / 30
-        out = det._track(MLToolPose(True, "", *map(tuple, TIPS)), shadow, 1080)
+        out = det._track(MLToolPose(True, "", *map(tuple, TIPS)), shadow, 1080, *NOTHING)
     assert out is shadow and "upside down" in det.tracker_status()["state"]
+
+
+def test_normal_rules_until_the_eye_is_found_then_the_tracker(monkeypatch):
+    det, clock = detector(monkeypatch)
+    used = []
+
+    class Seg(Net):
+        min_score = 0.3
+
+        def __init__(self, name):
+            self.name = name
+
+        def peaks(self, _frames):
+            used.append(self.name)
+            return tuple(np.zeros((1, *s)) for s in ((8, 2), (8,), (8, 3, 2), (8, 3)))
+
+        def __call__(self, _frames):
+            used.append(self.name + " collects")
+            return np.zeros((1, 8, 2)), np.zeros((1, 8))
+    det.seg, det.tracker_seg = Seg("normal"), Seg("tracker")
+    det.set_calibration(CAL, det.roi)
+    det.set_tracker(True)
+    det._tracker_ready()
+    det.tracker_seg.logits = scene(det.tracker, 4.0)[0][None]
+    forceps, shadow = MLToolPose(True, "", *map(tuple, TIPS)), MLToolPose(True, "", (400.0, 640.0), (400.0, 670.0))
+    det._picked_roi, det.shadow_min = det.roi, 0.1
+    det._prepare = lambda f: (f, lambda p: p)
+    det._picked = lambda *_a: [forceps, shadow]
+    img = np.zeros((1080, 1080, 3), np.uint8)
+
+    def go():
+        for _ in range(40):
+            clock[0] += 1 / 30
+            out = det.detect(img, adapt=True)
+        return out.shadow
+    assert go() is shadow and "finding the eye" in det.tracker_status()["state"]
+    assert used.count("normal") == 40 and used.count("tracker collects") == 20 and "tracker" not in used
+    det.set_calibration(CAL, det.roi, {**CAL})
+    used.clear()
+    assert go().reason == "tracked" and set(used) == {"tracker"}
+
+
+def test_the_fit_belongs_to_its_calibration(monkeypatch):
+    det, clock = detector(monkeypatch)
+    det.set_calibration(CAL, det.roi)
+    det.set_tracker(True)
+    det._tracker_ready()
+    monkeypatch.setattr(md.autocal.Collector, "due", lambda self, now: [1])
+    monkeypatch.setattr(md.autocal, "solve", lambda base, frames: ({**base, "light_rot_up": 0.7}, {}))
+    det._learn_eye(*NOTHING, wait=True)
+    assert det.eye_fit["base"] == CAL and det.eye_fit["circle"] == det.roi and det.eye_fit["inputs"]["light_rot_up"] == 0.7
+    det.set_calibration({**CAL, "light_depth_mm": 2.0}, det.roi)
+    det._tracker_ready()
+    assert det.eye_fit is None                              # another calibration: found again from scratch
+    det._learn_eye(*NOTHING, wait=True)
+    det.set_tracker(False)
+    assert det.eye_fit is None
+
+
+def test_the_fit_goes_to_the_orchestrator_and_comes_back(monkeypatch):
+    """The two real services' code against each other: what the stream gets is what the tracker uses."""
+    pytest.importorskip("fastapi")
+    import sys
+    import time
+    from pathlib import Path
+    import httpx
+    from fastapi.testclient import TestClient
+    sys.path.insert(0, str(Path(__file__).parents[2]))
+    from orchestrator.app import create_app
+    from mlseg import service
+    import tempfile
+    tmp = Path(tempfile.mkdtemp())
+    circle = {"cx": 540.0, "cy": 540.0, "r": 540.0}
+    detector_api = httpx.MockTransport(lambda _r: httpx.Response(200, json={"circle": circle, "normalized_size": 1080}))
+    app = create_app(calibration_path=tmp / "c.json", segmentation_url="http://d.test", stream_url="http://s.test",
+                     default_calibration_source=Path(__file__).parents[3] / "config/default_calibration.json",
+                     segmentation_transport=detector_api, detector_state_path=tmp / "state.json")
+    monkeypatch.setattr(service.httpx, "Client", lambda timeout: TestClient(app))
+    det, _ = detector(monkeypatch)
+    det.set_tracker(True)
+    service.follow_calibration(det, "http://testserver", every_s=0.02)
+
+    def until(done):
+        for _ in range(200):
+            if done():
+                return True
+            time.sleep(0.02)
+    assert until(lambda: det._calibration is not None) and det._tracker_ready()
+    base, seen, fitted = det._calibration
+    assert seen == tuple(det.roi) and fitted is None
+    det.eye_fit = {"base": base, "circle": seen, "inputs": {**base, "light_rot_up": 0.7}}
+    assert until(lambda: det._calibration[2] is not None) and det._calibration[2]["light_rot_up"] == 0.7
+    assert det._tracker_ready() and det.eye_fit is not None         # its own answer does not start it over
+    det.set_tracker(False)
+    assert until(lambda: app.state.eye_fit is None)                 # off: the stream has the saved calibration again

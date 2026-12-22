@@ -1,6 +1,7 @@
 """Learned drop-in for `detector.pipeline.Detector`: same `.detect()` / `.roi` / `_prepare()` contract."""
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -9,6 +10,7 @@ import numpy as np
 from detector.config import Settings
 from detector.pipeline import Detection, Detector, RodPose, ToolPose
 
+from . import autocal
 from .infer import Segmenter
 from .picking import SURE, Picker
 from .tracker import HeightTracker
@@ -71,8 +73,11 @@ class MLDetector(Detector):
         self.tracker_on = False
         self.tracker_seg = Segmenter(tracker_ckpt, device, min_score) if tracker_ckpt else None
         self.tracker = HeightTracker(self.tracker_seg.extra) if self.tracker_seg else None
-        self._calibration = None                    # (stream inputs, eye circle they belong to), see set_calibration
+        self._calibration = None                    # (stream inputs, eye circle they belong to, today's fit), see set_calibration
         self._calibrated = None                     # the one the tracker currently uses
+        self._collector: autocal.Collector | None = None
+        self._fitting = self._every_other = False
+        self.eye_fit: dict | None = None            # newest answer to "where does the eye sit today?", for the orchestrator
         self._tracker_state = "waiting for the calibration"
 
     # -- height tracker ----------------------------------------------------------
@@ -82,11 +87,12 @@ class MLDetector(Detector):
 
     def set_tracker(self, on: bool) -> None:
         self.tracker_on = bool(on) and self.tracker_available
-        self._calibrated = None                     # start afresh with the next live frame
+        self._calibrated = self._collector = self.eye_fit = None      # start afresh with the next live frame
 
-    def set_calibration(self, inputs: dict | None, circle) -> None:
-        """Calibration as the stream takes it, valid for this eye circle (cx, cy, r). Any thread."""
-        self._calibration = None if inputs is None else (inputs, None if circle is None else tuple(circle))
+    def set_calibration(self, inputs: dict | None, circle, fitted: dict | None = None) -> None:
+        """Calibration as the stream takes it, valid for this eye circle (cx, cy, r); fitted: the same with the eye where it
+        sits today (`eye_fit`, once the orchestrator has it, so that the stream uses the same). Any thread."""
+        self._calibration = None if inputs is None else (inputs, None if circle is None else tuple(circle), fitted)
 
     def tracker_status(self) -> dict:
         return {"available": self.tracker_available, "enabled": self.tracker_on,
@@ -101,16 +107,59 @@ class MLDetector(Detector):
             self._tracker_state = "needs an eye circle" if self.roi is None else "waiting for the calibration"
             return False
         if c is not self._calibrated:
+            if self._calibrated is None or c[:2] != self._calibrated[:2]:
+                self._collector, self.eye_fit = autocal.Collector(), None
             if self._calibrated is None or c != self._calibrated:
                 try:
-                    self.tracker.calibrate(c[0])
+                    self.tracker.calibrate(c[2] or c[0])
                 except (KeyError, TypeError, ValueError) as exc:
                     self.tracker.geo = None
                     self._tracker_state = f"calibration not usable: {exc}"
             self._calibrated = c
         return self.tracker.geo is not None
 
-    def _track(self, forceps: MLToolPose, shadow: MLToolPose, side: int) -> MLToolPose:
+    def _learn_eye(self, pts: np.ndarray, score: np.ndarray, wait: bool = False) -> None:
+        """Collect clear frames (px of the 1080 px square) and find from them, in the background, where the eye sits."""
+        now, col, (base, circle, _) = time.monotonic(), self._collector, self._calibrated
+        col.add(pts, score, now)
+        if self._fitting:
+            return
+        frames = col.due(now)
+        if frames is None:
+            return
+
+        def work():
+            try:
+                inputs, info = autocal.solve(base, frames)
+                if inputs is not None and self._collector is col:       # else switched off or another circle meanwhile
+                    self.eye_fit = {"base": base, "circle": circle, "inputs": inputs, **info}
+            except (ValueError, np.linalg.LinAlgError):
+                pass                                    # odd frames: the next ones will do
+            finally:
+                self._fitting = False
+        self._fitting = True
+        thread = threading.Thread(target=work, daemon=True, name="eye-fit")
+        thread.start()
+        if wait:
+            thread.join()
+
+    def _search(self, forceps: MLToolPose, shadow: MLToolPose, side: int, work: np.ndarray) -> MLToolPose:
+        """The stored calibration is of another day, too far off for the tracker: until the eye is found everything is as
+        without the tracker (same weights, same rules); its own weights only look at every other frame to find the eye."""
+        u = 1080.0 / side
+        two = lambda p: np.array([p.left_tip, p.right_tip], np.float64) * u if p.ok else None
+        if self.tracker.upside_down(two(forceps), None if shadow.reason == "inferred" else two(shadow)):
+            self._tracker_state = "image upside down for this calibration"
+        else:
+            self._every_other = not self._every_other
+            if self._every_other:
+                pts, score = (a[0] for a in self.tracker_seg([work]))
+                self._learn_eye(pts * u, score)
+            n = min(len(self._collector.frames(time.monotonic())), autocal.FEWEST)
+            self._tracker_state = f"finding the eye's position ({n}/{autocal.FEWEST} clear views), normal rules until then"
+        return self._hold_shadow(forceps, shadow, side)
+
+    def _track(self, forceps: MLToolPose, shadow: MLToolPose, side: int, pts: np.ndarray, score: np.ndarray) -> MLToolPose:
         """The shadow the tracked height implies, instead of the two picked shadow tips."""
         u = 1080.0 / side
         two = lambda p: np.array([p.left_tip, p.right_tip], np.float64) * u if p.ok else None
@@ -119,6 +168,7 @@ class MLDetector(Detector):
         if self.tracker.upside_down(tips, None if shadow.reason == "inferred" else two(shadow)):
             self._tracker_state = "image upside down for this calibration"
             return shadow                           # as without the tracker: the orchestrator then says so and stops
+        self._learn_eye(pts * u, score)
         self._tracker_state = "tracking" if got else "height not certain" if forceps.ok else "no forceps"
         if got is None:
             return MLToolPose(False, "height not certain", None, None, None, shadow.scores)
@@ -130,7 +180,8 @@ class MLDetector(Detector):
         t0 = cv2.getTickCount()
         work, back = prepared or self._prepare(frame)
         track = adapt and self._tracker_ready()      # live only: a single image has no past
-        seg = self.tracker_seg if track else self.seg
+        search = track and self._calibrated[2] is None
+        seg = self.tracker_seg if track and not search else self.seg
         if self.picker is None:
             pts, score = (a[0] for a in self.seg([work]))
             poses = self._strongest(pts, score, back)
@@ -143,7 +194,10 @@ class MLDetector(Detector):
             picker = self.picker if adapt else Picker(self.seg.min_score, self.shadow_min)
             poses = self._picked(picker, pts, score, pxy, psc, back, work.shape[0])
         side = work.shape[0] if self.roi is not None else frame.shape[0]
-        poses[1] = self._track(*poses, side) if track else self._hold_shadow(*poses, side)
+        if search:
+            poses[1] = self._search(*poses, side, work)
+        else:
+            poses[1] = self._track(*poses, side, pts, score) if track else self._hold_shadow(*poses, side)
         rod = self._rod(pts, score, back) if len(score) >= 10 else None
         self.view = work if self.roi is not None else frame
         size = work.shape[1::-1] if self.roi is not None else frame.shape[1::-1]

@@ -321,8 +321,8 @@ On r2 (5 s blocks) fewer wrong depths is beyond chance (-3.5 .. -1.1 points), mo
 ### Height tracker, live (off by default)
 `src/mlseg/tracker.py` is the frozen candidate above. Switch: *Height tracker (experimental)* in the orchestrator's source
 panel (works while running, is remembered), `POST /config {"tracker": true}` on the segmenter, or `make ml-cam TRACKER=1`.
-Off, nothing changes. The switch only appears when `weights/tracker.pt` exists (not published yet; `make weights` does not
-fetch it).
+Off, nothing changes. The switch only appears when `weights/tracker.pt` exists: `make weights` fetches it next to `last.pt`,
+`make publish-tracker M="note"` publishes a new one (own versions, folder `tracker/` on the same host).
 
 * It needs an eye circle and the calibration (read from the orchestrator every 2 s); until then the normal rules apply and
   the state next to the switch says what is missing.
@@ -331,22 +331,36 @@ fetch it).
 * Upside-down images: it steps aside, so the orchestrator's check still reports them.
 * Cost on the Mac: ~9 ms per frame on top of ~70.
 
-**It needs a calibration measured for the session.** r2 through the live code, right / wrong by more than 1 mm:
+* The rod is tracked as before. Its ends / shadow found by r4b and by the tracker's weights (every 60th frame): r1 87 / 51 % and 88 / 65 %,
+  r2 86 / 57 % and 88 / 68 %, 0.7-1.4 px apart (r3 shows hardly any rod).
 
-| calibration | before | tracker |
-|---|---|---|
-| from the other two recordings of that day | 80.6 / 1.33 % | 87.5 / 0.12 % |
-| same, every 2nd frame (~15 fps, as on the Mac) | | 86.2 / 0.06 % |
-| `config/default_calibration.json` (2026-11-09), image turned | 79.0 / 2.88 % | **18.8** / 0.84 % |
-| same, light position corrected | 78.0 / 3.93 % | 34.4 / 1.18 % |
+#### Finding the eye's position (`autocal.py`)
+The tracker needs light and camera to a few tenths of a mm, and the eye does not sit the same on two days. With the
+calibration of 2026-11-09 on the recordings of 2026-12-17 (image turned) it got only 18.8 % of the heights right on r2 (87 % with a
+calibration of that day) and showed nothing above 3 mm. So it first finds the eye itself:
 
-(The "before" column is recomputed from the stored live 3D points, which loses some of the wrong ones: 2.56 % in the
-original run; the tracker's default-calibration runs used every 2nd
-frame.) Between the two days the light moved 0.9 mm and the camera 1.7 mm. With the old calibration the tracker still works
-below 3 mm (< 1 mm: 95 / 0 %, 1-3 mm: 89 / 1.1 %) and mostly shows nothing above. For the recordings of 2026-12-17:
-`make calibration CAL=config/calibration_2026_12_17.json` (image not turned, eye roll reset). For another session:
-`scripts/eval_sim_gt.py <video> --write-calibration <json>` from a recording with its log. Open: finding light and camera
-from the running image.
+* Clear, different frames are collected; from 100 on, the turn of the eye (3 numbers) and its place in the image (2) are fitted
+  in the background (< 1 s), again with 1.6x more frames or after 60 s. Light, trocar and camera stay rigid to each other. Fitting
+  them as well fits the image better and the height worse (0.5-0.7 mm instead of 0.11-0.15).
+* A fit only counts if the earlier and the later half of its frames agree on the heights (0.25 mm).
+* Until then everything is as without the tracker (same weights and rules), but slower: every other frame the second network runs, too.
+* The orchestrator hands the result to the stream (`PUT /api/stream-calibration/eye`), so both use the same. It is not saved
+  and ends with the tracker, a new calibration or a new eye circle. Eye moved: switch the tracker off and on, or set the circle again.
+
+Whole live code, every 2nd frame, started from November's calibration at three places of each recording, weights that never
+saw the recording. Height within 1 mm / wrong by more, false touch = frames shown < 0.5 mm that are 1 mm or higher:
+
+| | today's rules (every frame) | tracker, once the eye is found | found after |
+|---|---|---|---|
+| r1 | 77.9 / 0.95 %, false touch 34 | 91.0 / 0.03 %, 1 | 40-71 s |
+| r2 | 81.0 / 0.96 %, false touch 132 | 90.4 / 0.02 %, 0 | 55-62 s |
+| r3 | 80.9 / 0.18 %, false touch 69 | 85.6 / 0.44 %, 0 | 21-125 s |
+| real touch (< 0.5 mm) shown, r1 / r2 / r3 | 98.9 / 92.6 / 71.0 % | 100 / 99.3 / 79.7 % | |
+
+(The columns do not cover the same frames: the right one starts when the eye is found, and sees half of the frames.) Median height
+error 0.12-0.14 mm; sideways 0.4-0.65 mm as before, because a turn about the centre of a sphere hardly shows. The limits on the turn
+were chosen on these recordings, and there is only this one pair of days: **not yet proven on a third day.**
+A calibration of the day can still be loaded: `make calibration CAL=config/calibration_2026_12_17.json`.
 
 **Augmentation bug, fixed 2026-12-22:** `PointDataset` seeded its augmentation with `torch.initial_seed()`, which does not
 change while the workers persist. Every frame had only as many different augmentations as there were workers (8), however
