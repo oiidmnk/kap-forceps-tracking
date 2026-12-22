@@ -24,6 +24,7 @@ class Smoother:
 
     def __init__(self, w: float, hold: int = 3):
         self.w, self.hold, self.last, self.missing = w, hold, None, {}
+        self.on_retina = False                  # the last shadows were computed on the retina (height tracker)
 
     # The rod's ends are unordered: keep each (end, its shadow) pair on the side it was on in the last push.
     SWAP = (("rod_a_px", "rod_a_shadow_px"), ("rod_b_px", "rod_b_shadow_px"))
@@ -46,6 +47,10 @@ class Smoother:
                 out[k] = p
         self.missing = {k: n for k, n in self.missing.items() if k in out}
         self.last = out
+        if self.SHADOWS[0] in pts:
+            self.on_retina = bool(flags.get("shadow_on_retina"))
+        elif self.on_retina and self.SHADOWS[0] in out:      # held points keep what they are
+            flags["shadow_on_retina"] = True
         return {**out, **flags}
 
     def swap_shadows(self) -> None:
@@ -312,6 +317,8 @@ class LiveWorker(threading.Thread):
         else:
             a, b = Smoother.SHADOWS
             r = client.post(url, json={"candidates": [pts, {**pts, a: pts[b], b: pts[a]}]})
+        if r.status_code == 409:                          # the orchestrator refuses the 3D and says why
+            raise RuntimeError(r.json().get("detail", "refused by the orchestrator"))
         r.raise_for_status()
         reply = r.json()
         if paired and reply.get("selected") == 1:

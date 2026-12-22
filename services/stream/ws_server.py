@@ -158,8 +158,9 @@ def rod_positions(data: Dict[str, Any]) -> Dict[str, Any]:
 def shadows_on_rod(data: Dict[str, Any], rod: Dict[str, Any]) -> Tuple[Any, Any]:
     """For the left and the right forceps shadow: the point of the rod it lies on, or None when it is on the retina
     (no rod, or the camera ray through the shadow pixel passes the rod). ``rod_aspect`` (length / thickness of the
-    rod, default 7.5) is an optional input."""
-    if rod.get("rod_a") is None or rod.get("rod_b") is None:
+    rod, default 7.5) is an optional input. ``shadow_on_retina`` (optional bool): the shadows were computed from a known
+    height, on the retina, whatever is seen there."""
+    if data.get("shadow_on_retina") or rod.get("rod_a") is None or rod.get("rod_b") is None:
         return None, None
     return tuple(
         shadow_point_on_rod(

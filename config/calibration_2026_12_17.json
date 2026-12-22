@@ -1,0 +1,27 @@
+{
+  "light_rot_up": 0.70855,
+  "light_rot_clock": 2.62053,
+  "light_depth_mm": 1.55536,
+  "light_aim_tilt": 0.56126,
+  "light_aim_clock": 1.15928,
+  "forceps_rot_up": 0.63687,
+  "forceps_rot_clock": 0.49835,
+  "eye_center_px": [
+    540.0,
+    540.0
+  ],
+  "eye_radius_px": 500.0,
+  "eye_radius_mm": 12.05,
+  "jaw_length_mm": 1.9,
+  "camera_focal_px": 1354.14575,
+  "camera_pp_px": [
+    506.80389,
+    539.93678
+  ],
+  "camera_center_mm": [
+    -0.90726,
+    -0.19144,
+    -22.07253
+  ],
+  "trocar_line_deg": 3.33
+}

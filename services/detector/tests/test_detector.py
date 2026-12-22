@@ -469,7 +469,7 @@ def test_push_offers_both_pairings_only_when_asked_and_follows_the_choice():
             self.sent.append(json)
             reply = {"selected": self.selected, "stream_result": {"error": None, "fit": {"residual_px": 4.0,
                                                                                          "implausible": None}}}
-            return type("Reply", (), {"raise_for_status": lambda self: None, "json": lambda self: reply})()
+            return type("Reply", (), {"status_code": 200, "raise_for_status": lambda self: None, "json": lambda self: reply})()
 
     base = Settings(background_path="", state_path="", orchestrator_url="http://orchestrator.test")
     worker = LiveWorker(Detector(base), base, RuntimeConfig("", None))
@@ -487,3 +487,55 @@ def test_push_offers_both_pairings_only_when_asked_and_follows_the_choice():
     worker._push(client, {"rod_a_px": [1.0, 1.0], "rod_b_px": [2.0, 2.0], "rod_a_shadow_px": [3.0, 3.0],
                           "rod_b_shadow_px": [4.0, 4.0], "rod_contact": False})
     assert "candidates" not in client.sent[-1]                          # rod only: nothing to pair
+
+
+def test_push_passes_on_why_the_orchestrator_refuses_the_3d():
+    from detector.live import LiveWorker
+    from detector.runtime import RuntimeConfig
+
+    class Client:
+        def post(self, url, json):
+            return type("Reply", (), {"status_code": 409, "json": lambda self: {"detail": "image upside down"}})()
+
+    cfg = Settings(background_path="", state_path="", orchestrator_url="http://orchestrator.test")
+    worker = LiveWorker(Detector(cfg), cfg, RuntimeConfig("", None))
+    with pytest.raises(RuntimeError, match="image upside down"):         # run() shows it as push_error
+        worker._push(Client(), dict(FORCEPS_POINTS))
+
+
+def test_height_tracker_switch(tmp_path):
+    """Only offered by a backend that has one; switching it neither restarts the source nor is forgotten."""
+    state = str(tmp_path / "c.json")
+    cfg = Settings(background_path="", source="", state_path=state)
+    with TestClient(create_app(cfg)) as client:
+        assert client.get("/config").json()["tracker"]["available"] is False
+        assert client.post("/config", json={"tracker": True}).status_code == 400
+        assert client.post("/config", json={"tracker": False}).status_code == 200
+
+    class Tracking(Detector):
+        tracker_available, on = True, False
+
+        def set_tracker(self, on):
+            self.on = on
+
+        def tracker_status(self):
+            return {"available": True, "enabled": self.on, "state": "off"}
+
+    app = create_app(cfg, Tracking(cfg))
+    with TestClient(app) as client:
+        assert client.get("/config").json()["tracker"]["enabled"] is False
+        version = app.state.runtime.version
+        assert client.post("/config", json={"tracker": True}).json()["tracker"]["enabled"] is True
+        assert app.state.runtime.version == version
+    again = Tracking(cfg)
+    create_app(cfg, again)
+    assert again.on is True
+
+
+def test_held_computed_shadows_stay_on_the_retina():
+    from detector.live import Smoother
+    s = Smoother(1.0)
+    pts = {"left_shadow_px": [1, 1], "right_shadow_px": [2, 2]}
+    assert s({**pts, "shadow_on_retina": True})["shadow_on_retina"] is True
+    assert s({"rod_a_px": [5, 5]})["shadow_on_retina"] is True         # held from the push before
+    assert "shadow_on_retina" not in s(pts)                              # seen shadows again

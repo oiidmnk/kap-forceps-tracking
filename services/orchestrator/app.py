@@ -6,6 +6,7 @@ import json
 import math
 import os
 import tempfile
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -231,6 +232,50 @@ def stream_calibration(calibration: dict[str, Any], detector_config: dict[str, A
     return out
 
 
+class OrientationCheck:
+    """Is the image the way round the calibration assumes? A shadow always falls away from the light. If the shadows of
+    the last pushes point towards the calibrated light instead, the image is upside down (the microscope's inverter or a
+    capture card on its head) and the 3D is wrong by many mm although every 2D point is right."""
+
+    LEAST, KEEP = 30, 90        # pushes needed to judge / remembered
+    MESSAGE = ("image upside down for this calibration (shadows fall towards the light): 3D stopped. Turn the image "
+               "inverter or restart with the other ROT (0/180), then set the eye circle again")
+    FLIPPED = -0.5              # median cosine between tip -> shadow and light -> tip below which the image is turned
+
+    def __init__(self) -> None:
+        self.cosines: deque[float] = deque(maxlen=self.KEEP)
+        self.light: tuple[float, float] | None = None
+
+    @staticmethod
+    def light_px(inputs: dict[str, Any]) -> tuple[float, float]:
+        """Image of the light's trocar, in the coordinates of the points (stream inputs, see stream_calibration)."""
+        up, clock, mm = inputs["light_rot_up"], inputs["light_rot_clock"], inputs["eye_radius_mm"]
+        x, y, z = (math.sin(up) * math.cos(clock), math.sin(up) * math.sin(clock), -math.cos(up))
+        if inputs.get("camera_focal_r") is not None:
+            (cx, cy, cz), (px, py) = inputs["camera_center_mm"], inputs["camera_pp_r"]
+            depth = max(z * mm - cz, 1e-3)
+            x = px + inputs["camera_focal_r"] * (x * mm - cx) / depth
+            y = py + inputs["camera_focal_r"] * (y * mm - cy) / depth
+        (ex, ey), r = inputs["eye_center_px"], inputs["eye_radius_px"]
+        return ex + r * x, ey + r * y
+
+    def __call__(self, inputs: dict[str, Any], new_forceps: bool = True) -> str | None:
+        """Look at one push (calibration and points merged; new_forceps False: a rod-only push that repeats the last
+        forceps, nothing new to learn from); -> what is wrong, or None."""
+        light = self.light_px(inputs)
+        if self.light is None or math.dist(light, self.light) > 0.1 * inputs["eye_radius_px"]:
+            self.cosines.clear()                                    # another calibration: judge anew
+            self.light = light
+        tip, shadow = (np.mean([inputs[f"left_{k}_px"], inputs[f"right_{k}_px"]], axis=0) for k in ("tip", "shadow"))
+        away, cast = tip - light, shadow - tip
+        n = float(np.linalg.norm(away) * np.linalg.norm(cast))
+        if new_forceps and np.linalg.norm(cast) >= 0.08 * inputs["eye_radius_px"] and n > 0:    # near the retina: no direction
+            self.cosines.append(float(away @ cast) / n)
+        if len(self.cosines) < self.LEAST or float(np.median(self.cosines)) >= self.FLIPPED:
+            return None
+        return self.MESSAGE
+
+
 def polygon_centroid(points: list[list[float]]) -> list[float]:
     if not points:
         raise OrchestratorError("polygon has no points")
@@ -295,6 +340,8 @@ def validate_manual_points(payload: Any) -> dict[str, Any]:
         points.update({key: _as_vec2(payload[key], key) for key in keys})
     if has_rod:
         points["rod_contact"] = bool(payload.get("rod_contact", False))
+    if payload.get("shadow_on_retina") and "left_shadow_px" in points:   # computed by the height tracker, not seen
+        points["shadow_on_retina"] = True
     return points
 
 
@@ -564,6 +611,7 @@ def create_app(
     service.state.stream_url = stream_url
     service.state.segmentation_transport = segmentation_transport
     service.state.stream_transport = stream_transport
+    service.state.orientation = OrientationCheck()
 
     async def to_stream(calibration: dict[str, Any]) -> dict[str, Any]:
         config = None
@@ -621,6 +669,16 @@ def create_app(
             return service.state.calibration_store.save(payload)
         except OrchestratorError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @service.get("/api/stream-calibration")
+    async def get_stream_calibration() -> dict[str, Any]:
+        """The saved calibration as the stream gets it, and the eye circle it is valid for (for the height tracker)."""
+        try:
+            calibration = service.state.calibration_store.load()
+            config = await get_detector_config(service.state.segmentation_url, service.state.segmentation_transport)
+        except OrchestratorError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"inputs": stream_calibration(calibration, config), "circle": config.get("circle")}
 
     @service.post("/api/apply-calibration")
     async def apply_calibration() -> dict[str, Any]:
@@ -743,6 +801,8 @@ def create_app(
                 forceps = {key: current[key] for key in REQUIRED_CLASS_TO_INPUT.values() if current.get(key) is not None}
                 if len(forceps) < len(REQUIRED_CLASS_TO_INPUT):
                     raise OrchestratorError("no forceps points yet: the stream needs one frame with the forceps first")
+                if current.get("shadow_on_retina"):
+                    forceps["shadow_on_retina"] = True
             base = {**await to_stream(calibration), **forceps}
             selected = 0
             if len(hypotheses) > 1:
@@ -750,6 +810,9 @@ def create_app(
                     service.state.stream_url, [{**base, **p} for p in hypotheses], service.state.stream_transport)
                 points = hypotheses[selected]
             stream_payload = {**base, **points}
+            upside_down = service.state.orientation(stream_payload, new_forceps="left_tip_px" in points)
+            if upside_down:
+                raise HTTPException(status_code=409, detail=upside_down)
             stream_result = await put_stream_inputs(
                 service.state.stream_url,
                 stream_payload,

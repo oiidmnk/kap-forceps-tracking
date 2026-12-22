@@ -58,6 +58,25 @@
     select.value = current || ''
   }
 
+  // Height tracker: only offered by the learned segmenter with its tracker weights
+  const trackerRow = document.getElementById('tracker-row')
+  const trackerToggle = document.getElementById('tracker-toggle')
+  const trackerState = document.getElementById('tracker-state')
+  function showTracker(t) {
+    trackerRow.hidden = !(t && t.available)
+    if (!t || trackerToggle.disabled) return
+    trackerToggle.checked = t.enabled
+    trackerState.textContent = t.enabled ? `· ${t.state}` : ''
+  }
+  trackerToggle.addEventListener('change', async () => {
+    const on = trackerToggle.checked
+    trackerToggle.disabled = true
+    let state = null
+    try { state = (await post('/api/source/config', { tracker: on })).config.tracker; setStatus(`height tracker ${on ? 'on' : 'off'}`, true) }
+    catch (e) { trackerToggle.checked = !on; setStatus(e.message, false) }
+    finally { trackerToggle.disabled = false; if (state) showTracker(state) }
+  })
+
   async function loadSource() {
     const revision = editorRevision
     const requestId = ++sourceRequestId
@@ -66,6 +85,7 @@
     detectorUrl.value = data.detector_url
     if (data.error) { setStatus(data.error, false); return }
     fillSources(data.sources, data.config.source)
+    showTracker(data.config.tracker)
     savedCircle = data.config.circle
     if (!dirty) circle = savedCircle ? { ...savedCircle } : null
     updateReadout()

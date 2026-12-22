@@ -42,6 +42,7 @@ services:
       SOURCE: ${SOURCE:-/data/video/forceps_lev1.mp4}
       ORCHESTRATOR_URL: http://orchestrator:8090
       DETECTOR_STATE: /state/segmenter.json
+      MLSEG_TRACKER: ${TRACKER:-0}              # 1 = start with the height tracker on (needs weights/tracker.pt)
     volumes:
       - ./data:/data:ro
       - ./services/mlseg/weights:/weights:ro

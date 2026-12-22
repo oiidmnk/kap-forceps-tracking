@@ -25,7 +25,7 @@ def test_rod_channels_share_one_heatmap_and_mask():
 def test_forceps_shadow_is_held_briefly_then_dropped(monkeypatch):
     from mlseg import detector as D
     det = D.MLDetector.__new__(D.MLDetector)
-    det.shadow_hold_s, det._offset = 1.0, None
+    det.shadow_hold_s, det._offset, det.roi = 1.0, None, None
     t = [100.0]
     monkeypatch.setattr(D.time, "monotonic", lambda: t[0])
     tips = D.MLToolPose(True, "", (10.0, 10.0), (20.0, 10.0))

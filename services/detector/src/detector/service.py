@@ -34,6 +34,7 @@ class ConfigIn(BaseModel):
     source: str | None = None
     circle: CircleIn | None = None
     clear_circle: bool = False
+    tracker: bool | None = None          # height tracker on/off (learned backend with tracker weights)
 
 
 def _decode(payload: bytes) -> np.ndarray:
@@ -49,6 +50,9 @@ def create_app(cfg: Settings | None = None, detector: Detector | None = None) ->
     detector = detector or Detector(cfg)
     runtime = RuntimeConfig(cfg.source, cfg.state_path)
     detector.roi = runtime.circle
+    can_track = getattr(detector, "tracker_available", False)
+    if can_track and runtime.tracker is not None:
+        detector.set_tracker(runtime.tracker)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -111,7 +115,8 @@ def create_app(cfg: Settings | None = None, detector: Detector | None = None) ->
         raw = live.raw if live else None
         return {**runtime.as_dict(), "normalized_size": cfg.work_size,
                 "frame_size": None if raw is None else [raw.shape[1], raw.shape[0]],
-                "background": detector.bg.state}
+                "background": detector.bg.state,
+                "tracker": detector.tracker_status() if can_track else {"available": False, "enabled": False, "state": "off"}}
 
     upload_dir = Path(os.getenv("VIDEO_DIR", "/data/video"))
 
@@ -175,6 +180,14 @@ def create_app(cfg: Settings | None = None, detector: Detector | None = None) ->
     @app.post("/config")
     def set_config(body: ConfigIn) -> dict:
         """Change source and/or eye circle (raw-frame px). The pipeline input becomes the circle content, 1:1."""
+        if body.tracker is not None:
+            if body.tracker and not can_track:
+                raise HTTPException(400, "this detector has no height tracker (needs the learned segmenter with weights/tracker.pt)")
+            if can_track:
+                runtime.set_tracker(body.tracker)
+                detector.set_tracker(body.tracker)
+            if body.source is None and body.circle is None and not body.clear_circle:
+                return _config()                 # nothing else asked: leave the running source alone
         kw = {}
         if body.source is not None:
             src = body.source.strip()

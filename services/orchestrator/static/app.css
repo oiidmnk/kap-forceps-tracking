@@ -65,6 +65,8 @@ details[open]>summary { margin-bottom:16px; }
 .stage-col,.labeling-stage { min-width:0; }
 .stage-toolbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
 label.inline { display:flex; align-items:center; gap:10px; }
+label[hidden] { display:none; }
+#tracker-toggle { width:auto; }
 .stage-toolbar select { max-width:200px; }
 .control-group label.inline { justify-content:space-between; margin-bottom:14px; }
 .control-group input[type=range] { width:48%; }

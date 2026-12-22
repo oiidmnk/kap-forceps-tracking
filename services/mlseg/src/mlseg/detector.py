@@ -11,6 +11,13 @@ from detector.pipeline import Detection, Detector, RodPose, ToolPose
 
 from .infer import Segmenter
 from .picking import SURE, Picker
+from .tracker import HeightTracker
+
+# When a lost shadow may be held (see _hold_shadow), in px of a 1080 px frame. Measured against the simulator's log on
+# three recordings (README, "Holding a lost shadow").
+HOLD_MOVE = 15.0        # the tips moved less than this since the shadow was seen
+HOLD_SCORE = 0.2        # both shadow tips were at least this certain then
+HOLD_RIM = 0.97         # and are still inside this share of the eye circle
 
 TOOLS = (("forceps", ("left_tip", "right_tip")), ("shadow", ("left_tip", "right_tip")))
 
@@ -45,7 +52,7 @@ class _NoBackground:
 class MLDetector(Detector):
     def __init__(self, ckpt: str, cfg=None, device: str | None = None, min_score: float = 0.3,
                  shadow_min_score: float = 0.1, rod_min_score: float = 0.3, rod_shadow_min_score: float = 0.2,
-                 shadow_hold_s: float = 1.0, pick: bool = True, light: bool = True):
+                 shadow_hold_s: float = 0.5, pick: bool = True, light: bool = True, tracker_ckpt: str | None = None):
         super().__init__(cfg or Settings(background_path=""))
         self.bg = _NoBackground()
         self.seg = Segmenter(ckpt, device, min_score)
@@ -56,26 +63,87 @@ class MLDetector(Detector):
         self.shadow_min = shadow_min_score         # low confidence != wrong position for shadow tips (measured), see README
         self.rod_min, self.rod_shadow_min = rod_min_score, rod_shadow_min_score
         # The forceps shadow vanishes for a moment when it runs into the rod's shadow (grasping): keep the last
-        # tip -> shadow offset for this long instead of dropping the forceps (reported with reason "held").
+        # tip -> shadow offset for up to this long instead of dropping the forceps (reported with reason "held").
         self.shadow_hold_s = shadow_hold_s
-        self._offset: tuple[np.ndarray, float] | None = None
+        self._offset: tuple[np.ndarray, np.ndarray, float] | None = None      # tip -> shadow, the tips, when
         self._picked_roi = None
+        # Optional height tracker (tracker.py) with its own weights; the live worker switches it on and off.
+        self.tracker_on = False
+        self.tracker_seg = Segmenter(tracker_ckpt, device, min_score) if tracker_ckpt else None
+        self.tracker = HeightTracker(self.tracker_seg.extra) if self.tracker_seg else None
+        self._calibration = None                    # (stream inputs, eye circle they belong to), see set_calibration
+        self._calibrated = None                     # the one the tracker currently uses
+        self._tracker_state = "waiting for the calibration"
+
+    # -- height tracker ----------------------------------------------------------
+    @property
+    def tracker_available(self) -> bool:
+        return self.tracker is not None and self.picker is not None
+
+    def set_tracker(self, on: bool) -> None:
+        self.tracker_on = bool(on) and self.tracker_available
+        self._calibrated = None                     # start afresh with the next live frame
+
+    def set_calibration(self, inputs: dict | None, circle) -> None:
+        """Calibration as the stream takes it, valid for this eye circle (cx, cy, r). Any thread."""
+        self._calibration = None if inputs is None else (inputs, None if circle is None else tuple(circle))
+
+    def tracker_status(self) -> dict:
+        return {"available": self.tracker_available, "enabled": self.tracker_on,
+                "state": self._tracker_state if self.tracker_on else "off"}
+
+    def _tracker_ready(self) -> bool:
+        """Switched on, and its calibration fits the current eye circle? Otherwise the normal rules apply."""
+        if not self.tracker_on:
+            return False
+        c = self._calibration
+        if self.roi is None or c is None or c[1] != tuple(self.roi):
+            self._tracker_state = "needs an eye circle" if self.roi is None else "waiting for the calibration"
+            return False
+        if c is not self._calibrated:
+            if self._calibrated is None or c != self._calibrated:
+                try:
+                    self.tracker.calibrate(c[0])
+                except (KeyError, TypeError, ValueError) as exc:
+                    self.tracker.geo = None
+                    self._tracker_state = f"calibration not usable: {exc}"
+            self._calibrated = c
+        return self.tracker.geo is not None
+
+    def _track(self, forceps: MLToolPose, shadow: MLToolPose, side: int) -> MLToolPose:
+        """The shadow the tracked height implies, instead of the two picked shadow tips."""
+        u = 1080.0 / side
+        two = lambda p: np.array([p.left_tip, p.right_tip], np.float64) * u if p.ok else None
+        tips = two(forceps)
+        got = self.tracker(self.tracker_seg.logits[0], tips, time.monotonic())
+        if self.tracker.upside_down(tips, None if shadow.reason == "inferred" else two(shadow)):
+            self._tracker_state = "image upside down for this calibration"
+            return shadow                           # as without the tracker: the orchestrator then says so and stops
+        self._tracker_state = "tracking" if got else "height not certain" if forceps.ok else "no forceps"
+        if got is None:
+            return MLToolPose(False, "height not certain", None, None, None, shadow.scores)
+        l, r = (tuple(float(v) for v in p / u) for p in got.shadow)
+        return MLToolPose(True, "tracked", l, r, None, {**shadow.scores, "certain": got.certain, "support": got.support,
+                                                        "height_mm": got.height})
 
     def detect(self, frame: np.ndarray, adapt: bool = False, prepared=None, priors=None) -> Detection:
         t0 = cv2.getTickCount()
         work, back = prepared or self._prepare(frame)
+        track = adapt and self._tracker_ready()      # live only: a single image has no past
+        seg = self.tracker_seg if track else self.seg
         if self.picker is None:
             pts, score = (a[0] for a in self.seg([work]))
             poses = self._strongest(pts, score, back)
         else:
-            pts, score, pxy, psc = (a[0] for a in self.seg.peaks([work]))
+            pts, score, pxy, psc = (a[0] for a in seg.peaks([work]))
             if self.roi != self._picked_roi:            # another eye circle: other pixels, the light is elsewhere
                 self.picker.reset()
                 self._picked_roi = self.roi
             # only the live stream (adapt) has a previous frame; a single image is picked without memory
             picker = self.picker if adapt else Picker(self.seg.min_score, self.shadow_min)
             poses = self._picked(picker, pts, score, pxy, psc, back, work.shape[0])
-        poses[1] = self._hold_shadow(poses[0], poses[1])
+        side = work.shape[0] if self.roi is not None else frame.shape[0]
+        poses[1] = self._track(*poses, side) if track else self._hold_shadow(*poses, side)
         rod = self._rod(pts, score, back) if len(score) >= 10 else None
         self.view = work if self.roi is not None else frame
         size = work.shape[1::-1] if self.roi is not None else frame.shape[1::-1]
@@ -130,14 +198,25 @@ class MLDetector(Detector):
         return MLToolPose(ok, "" if ok else ("tool not visible" if not p else "one jaw tip missing"),
                           p.get("left_tip"), p.get("right_tip"), jn, sc)
 
-    def _hold_shadow(self, forceps: MLToolPose, shadow: MLToolPose) -> MLToolPose:
-        now = time.monotonic()
+    def _hold_shadow(self, forceps: MLToolPose, shadow: MLToolPose, side: int = 1080) -> MLToolPose:
+        """A lost shadow stays at its last offset from the tips, but only while that is still about true: the offset is
+        the height above the retina, so an old one shows a tool that went down as still being high. Better no 3D for
+        a moment than a wrong one."""
+        now, u = time.monotonic(), 1080.0 / side
         if forceps.ok and shadow.ok and shadow.reason != "held":
-            self._offset = (np.subtract([shadow.left_tip, shadow.right_tip], [forceps.left_tip, forceps.right_tip]), now)
+            tips = np.array([forceps.left_tip, forceps.right_tip], np.float64)
+            sure = min(shadow.scores.get(k, 1.0) for k in ("left_tip", "right_tip")) >= HOLD_SCORE
+            self._offset = (np.subtract([shadow.left_tip, shadow.right_tip], tips), tips, now) if sure else None
             return shadow
-        if not forceps.ok or self._offset is None or now - self._offset[1] > self.shadow_hold_s:
+        if not forceps.ok or self._offset is None or now - self._offset[2] > self.shadow_hold_s:
             return shadow
-        off = self._offset[0]
+        off, was, _ = self._offset
+        tips = np.array([forceps.left_tip, forceps.right_tip], np.float64)
+        if np.linalg.norm((tips - was).mean(0)) * u > HOLD_MOVE:
+            self._offset = None                     # not again when the tool happens to come back
+            return shadow
+        if self.roi is not None and np.linalg.norm(tips + off - side / 2, axis=1).max() > HOLD_RIM * side / 2:
+            return shadow
         tip = lambda p, o: (float(p[0] + o[0]), float(p[1] + o[1]))
         return MLToolPose(True, "held", tip(forceps.left_tip, off[0]), tip(forceps.right_tip, off[1]), None,
                           shadow.scores)

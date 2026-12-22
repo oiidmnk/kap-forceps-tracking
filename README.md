@@ -45,8 +45,14 @@ make ml-cam CAM=<index>  # capture card -> learned segmenter -> orchestrator -> 
 ```
 
 `make ml-cam` starts orchestrator, stream and viz in Docker, the segmenter natively, and pushes
-`config/default_calibration.json` (`make calibration`). `ROT=180` if the image stands on its head, `KEEP=1` keeps the
-eye circle of the last session. Docker/OrbStack must be running. Stop with Ctrl+C and `make ml-down`.
+`config/default_calibration.json` (`make calibration`). `ROT=180` if the image stands on its head (the 3D then
+stops and the live view says "image upside down", [details](docs/3d.md#image-upside-down)), `KEEP=1` keeps the eye circle
+of the last session. Docker/OrbStack must be running. Stop with Ctrl+C and `make ml-down`.
+
+`TRACKER=1`, or *Height tracker (experimental)* in the orchestrator's source panel, takes the height from the whole forceps
+shadow and follows it over time; off by default. It needs `services/mlseg/weights/tracker.pt` and a calibration measured
+for the session (`CAL=<json>`): with the default one it mostly shows no height above 3 mm
+([details](services/mlseg/README.md#height-tracker-live-off-by-default)).
 
 Without a capture card: `make up` runs the classical detector on `data/video/forceps_lev1.mp4` in a loop.
 
@@ -89,7 +95,7 @@ camera is measured on is not yet checked; the stream reports the tip in only 65â
 
 `config/default_calibration.json` holds trocars, light, camera (in video px), eye radius and jaw length, measured from
 the simulator's trajectory logs of 2026-11-09 ([docs/3d.md](docs/3d.md)). The orchestrator keeps its own copy in its
-state volume; `make calibration` pushes the file to the running orchestrator and stream without touching eye circle
+state volume; `make calibration` (`CAL=<json>` for another file, e.g. `config/calibration_2026_12_17.json`) pushes the file to the running orchestrator and stream without touching eye circle
 and eye roll. API: `GET/PUT /api/calibration`, `POST /api/apply-calibration`, `GET/POST/DELETE /api/eye-roll`.
 
 ## Other sources

@@ -14,10 +14,11 @@ cd services/mlseg && MLSEG_CKPT=weights/last.pt pytest    # needs torch, timm, .
 ```
 Env: `MLSEG_CKPT`, `MLSEG_DEVICE` (cuda/mps/cpu, auto), `MLSEG_MIN_SCORE` (default 0.3: forceps tips/junction),
 `MLSEG_SHADOW_MIN_SCORE` (default 0.1: shadow tips - low confidence there still means an accurate position, measured),
-`MLSEG_ROD_MIN_SCORE` (0.3) / `MLSEG_ROD_SHADOW_MIN_SCORE` (0.2) for the rod, `MLSEG_SHADOW_HOLD_S` (1.0: forceps tips seen but
-not their shadow -> keep the last tip-to-shadow offset this long, reported as shadow reason `held`, thin rings in the live
-view), `MLSEG_PICK` (1; 0 = each channel's strongest peak as before, see below), `MLSEG_LIGHT` (1; 0 = picking without the
-light's rays, see below). Speed: ~10 ms/frame on GPU,
+`MLSEG_ROD_MIN_SCORE` (0.3) / `MLSEG_ROD_SHADOW_MIN_SCORE` (0.2) for the rod, `MLSEG_SHADOW_HOLD_S` (0.5: forceps tips seen but
+not their shadow -> keep the last tip-to-shadow offset for at most this long, reported as shadow reason `held`, thin rings in
+the live view, see [Holding a lost shadow](#holding-a-lost-shadow)), `MLSEG_PICK` (1; 0 = each channel's strongest peak as before, see below), `MLSEG_LIGHT` (1; 0 = picking without the
+light's rays, see below), `MLSEG_TRACKER` (0; 1 = start with the [height tracker](#height-tracker-live-off-by-default) on),
+`MLSEG_TRACKER_CKPT` (default `tracker.pt` next to `MLSEG_CKPT`; without that file there is no tracker). Speed: ~10 ms/frame on GPU,
 ~500 ms on CPU (768 px input).
 
 ## Picking the tips among the peaks (`picking.py`)
@@ -101,6 +102,24 @@ all with the tips behind the rod or outside the view; in 30 % the shadow is not 
 tool is high above the retina and its shadow wide and blurred, which the net scores 0.03-0.07. The latter needs
 labelled frames of that kind, not post-processing.
 
+(Numbers of this section and of r5/r6 below were taken with the old hold: 1 s, without conditions.)
+
+### Holding a lost shadow
+The offset tip -> shadow is the height above the retina. Kept while the tool moves, it shows a tool that went down as still
+being high. Against the simulator's log (2026-12-17, next section) 57 % of the held shadows were more than 25 px off, and
+34 % were held while the real shadow was outside the view. A shadow is now held only while all of this is true:
+both shadow tips scored >= 0.2 when last seen, the tips moved < 15 px since, < 0.5 s passed, and the held tips are inside
+the eye circle (0.97 of the radius). Whole chain with r4b, frames with the shadow in view, camera and trocars right:
+
+| 3D tip, old -> new hold | r1 | r2 | r3 |
+|---|---|---|---|
+| shown | 86.2 -> 71.2 % | 86.6 -> 72.0 % | 84.8 -> 76.7 % |
+| within 1 mm of the truth | 76.7 -> 68.5 % | 76.4 -> 68.7 % | 81.3 -> 76.1 % |
+| **wrong by more than 1 mm** | **9.5 -> 2.7 %** | **10.2 -> 3.3 %** | **3.5 -> 0.6 %** |
+
+The price is the first row: the 3D is missing more often, because most good holds go too. The thresholds were picked
+on r1 and r2 and r3 agrees, but it is not a fully independent check: a first look at distance and age had included r3.
+
 ### Trying it in the weights: r5 (not published)
 `scripts/gen_rod_rays.py` makes forceps-shadow labels for rod footage with the live detector (picker, light) as the
 teacher: frames where all four tips are certain and on their rays, and gaps of up to 90 frames between two such
@@ -160,6 +179,178 @@ lr 1e-4, two seeds). Picked, with the rays; shares are of the frames with a forc
 None of them is published: better in one place, slightly worse in two, and the labels come from the model itself,
 so a round can only spread what it already does where it is certain. What is missing is footage and ground truth of
 the hard cases (tool high above the retina, shadows of other objects), not another round.
+
+## Ground truth from the simulator's log (2026-12-17)
+The simulator logs the pose of the eye, the forceps and the lamp. `gen_sim.py` casts each jaw tip from the lamp onto the
+retina, which gives both shadow tips without asking any shadow detector - also where they overlap, are blurred or hidden.
+About 1 px (median) from the shadows r4b is certain of; not valid while the tip touches the retina (< 0.15 mm).
+```bash
+python scripts/gen_sim.py run.mp4 --ckpt weights/last.pt --gt run.npz [--train-out data/run --skip A:B]   # log CSV next to the video
+python scripts/eval_sim.py run.mp4 --gt run.npz --ckpt new.pt [--apart A:B]                               # scores per situation
+```
+Three recordings that r4b never saw (r1 10-53-27, r2 11-06-53, r3 11-28-54), the net's picked shadows without hold:
+
+| r4b | r1 | r2 | r3 |
+|---|---|---|---|
+| both forceps tips within 10 px | 95 % | 94 % | 98 % |
+| both shadow tips within 10 px | 61 % | 63 % | 72 % |
+| shadow reported > 25 px off | 20 % | 17 % | 11 % |
+| jaws open, shadows overlapping: both within 10 px | 5 % | 15 % | 0.4 % |
+
+So the forceps is fine and the shadow is the weak spot. **Open: overlapping shadows.** When the tool is turned so that both
+shadows fall on one spot, r4b puts them side by side or on the front one; no rule after the net repairs that.
+**Why:** the old training labels often had both shadow tips on one spot while the jaws were open (rod4 130 of 562, rod5 326 of
+1106, train18 122 of 1278 frames), so the net learnt it. `data.drop_merged` now ignores the contradicting pair.
+
+### Fine-tuning on the recordings (not published: r4b stays)
+`finetune.py` continues from r4b on two recordings plus the old data; the third recording is held out. Two recipes with two
+seeds each (shadows hidden under the tool ignored, or taught at their true place). 3D of all frames with the shadow in view,
+through the live code, calibration from the other two recordings:
+
+| held out | model | right (< 1 mm) | wrong > 1 mm | wrong > 2 mm | < 1 mm above the retina: right / wrong |
+|---|---|---|---|---|---|
+| r1 | r4b | 77.4 % | 2.00 % | 0.75 % | 97.5 / 0 % |
+| r1 | mean of the 4 runs | 94.7 % | 2.37 % | 1.55 % | 100 / 0 % |
+| r1 | half r4b, half that mean | 91.3 % | 1.83 % | 1.52 % | 100 / 0 % |
+| r1 | same, with thresholds | 84.8 % | 0.42 % | 0.28 % | 97.5 / 0 % |
+| r3 | r4b | 80.8 % | 0.32 % | 0.14 % | 69.0 / 0.05 % |
+| r3 | mean of the 4 runs | 89.8 % | 4.26 % | 1.16 % | 82.9 / 4.90 % |
+| r3 | half r4b, half that mean | 87.3 % | 1.33 % | 0.30 % | 78.6 / 2.50 % |
+| r3 | same, with thresholds | 81.7 % | 0.44 % | 0.12 % | 61.3 / 0.54 % |
+
+Thresholds: the more certain shadow tip >= 0.25 and the other >= 0.1 (held and inferred tips exempt from the respective one).
+They, and the share of r4b, were chosen on r1 and r3, so these numbers are slightly optimistic.
+
+- The new models see far more shadows, but guess at faint ones; near the retina on r3 that means more wrong depths than r4b.
+  Not acceptable, so nothing was published and the thresholds are not in the code.
+- Averaging the weights with r4b's keeps most of the gain with fewer wrong depths and less change on the old videos
+  (certain shadows of the old forceps video moved > 25 px: 8 -> 3 %).
+- **The log is right near the retina** (checked, as the verdict hangs on it): where the net is certain of both shadow tips, its
+  3D is 0.09-0.32 mm (median) from the log at 0.15-1 mm height, reading 0.02-0.19 mm lower, and 18 raw frames of r3 looked at
+  agree. Weaker below 0.3 mm (few certain frames); under 0.15 mm is left out. Nearly closed jaws get one label between the tips.
+- All 11 wrong frames < 1 mm of the half/half model with thresholds on r3 are "held" or "inferred" shadows, i.e. the rules
+  after the net, which the thresholds partly exempt.
+- A rule "a shadow tip on the jaw tip while the other is far off is wrong" removes some errors but also right frames.
+- Remaining errors: very faint shadows placed too far along, and one shadow tip put on the jaw tip (optic disc).
+- **Stricter rules after the net** (fixed before looking; no threshold tuned again; live replay, all errors counted):
+  A = the thresholds apply before the hold, B = A and an inferred shadow is never held, C = B and a hidden tip is only
+  inferred from one that is certain (0.5).
+
+  | right / wrong > 1 mm / wrong > 2 mm | r1 | r3 | r3 < 1 mm: right / wrong |
+  |---|---|---|---|
+  | r4b as is | 76.8 / 2.58 / 1.33 | 80.8 / 0.37 / 0.19 | 69.0 / 0.05 |
+  | half/half + A | 87.7 / 1.24 / 1.07 | 83.4 / 0.60 / 0.13 | 65.7 / 0.59 |
+  | half/half + B | 86.9 / 1.24 / 1.07 | 82.5 / 0.45 / 0.07 | 63.5 / 0.20 |
+  | half/half + C | 86.0 / 1.25 / 1.08 | 81.5 / 0.43 / 0.02 | 63.1 / 0.00 |
+
+  C removes the wrong depths near the retina, also with a third or two thirds of the new weights (0 / 0.15 %), but the shadow
+  is shown less there than with r4b, so it still does not pass. With r4b itself, B and C without the thresholds remove
+  almost no errors and A costs 11 points of right frames < 1 mm on r3: r4b keeps its rules.
+
+### Height tracker (passed the exam on r2, not in the live code yet)
+With the tip and the light known, a shadow can only lie on one line, so the only unknown is the depth of the tool. The tracker
+reads the shadow heatmaps at the place every depth implies (within ~6 % of the offset sideways, as the light is only known
+roughly), holds both jaw tips within 0.62 mm of each other, and sums the evidence over time (causal Bayes filter, 0.1 mm steps). It shows a
+position when 99 % of the probability lies within 1 mm. It replaces picker, hold and inferred tips for the shadow. What a heatmap score is
+worth is learnt from recordings other than the scored one: one table for all depths; a table per depth zone overfitted.
+
+Half/half model + tracker against r4b with the live rules. Settings were chosen on r1 and r3; r2 was run once, after setup and pass
+criteria had been written down. right / wrong > 1 mm:
+
+| | r1 r4b | r1 tracker | r3 r4b | r3 tracker | **r2 r4b** | **r2 tracker** |
+|---|---|---|---|---|---|---|
+| all | 76.8 / 2.58 | 83.2 / 0.75 | 80.8 / 0.37 | 85.6 / 0.22 | 80.6 / 2.56 | 82.8 / 0.43 |
+| < 1 mm above the retina | 97.5 / 0 | 99.4 / 0 | 69.0 / 0.05 | 87.0 / 0.05 | 94.3 / 0.37 | 99.4 / 0.24 |
+| 1-3 mm | 88.4 / 0 | 97.2 / 0.31 | 77.6 / 0.10 | 81.6 / 0.92 | 91.6 / 1.11 | 89.5 / 2.32 |
+
+On r2 (5 s blocks) fewer wrong depths is beyond chance (-3.5 .. -1.1 points), more right ones is not (-0.5 .. +5.0).
+- **Open: 1-3 mm.** More wrong depths than r4b on all three, mostly "touching" while the tool is 1-2.5 mm up. The raw frames show
+  a gap between jaw and shadow, so the log is right. On r2 the shadow tips are inside another object's wide shadow there.
+- **Whole jaw shadow, first try after the exam** (`line.py`, `trk5.py`: how dark the image is along the jaw shadow each depth implies,
+  worth learnt from other recordings, weight .3). right / wrong > 1 mm: r1 86.6 / 0.84, r2 85.0 / 0.68, r3 87.3 / 0.06; wrong frames at
+  1-3 mm 2 -> 1, 25 -> 13, 27 -> 5. But r2 has more wrong > 3 mm (0.29 -> 0.68 %) and out of view (11.2 -> 17.1 %), and the frames in the
+  wide shadow still read ~0.3 mm: its edge is a dark line too. Next: a heatmap channel for the jaw shadow, labelled from the log.
+- **Whole jaw shadow, learnt** (`ftl.py`, `nline.py`, `trk6.py`, same fixed tracker settings, line weight .3; one training seed). Two more channels, left / right
+  jaw shadow, labelled from the log, 4 epochs from the split's own average, then half r4b. A = that; B = A + artificial dark bands over the shadow.
+  right / wrong > 1 mm, model never saw the recording:
+
+  | | r1 | r2 | r3 |
+  |---|---|---|---|
+  | exam tracker | 83.2 / 0.75 | 82.8 / 0.43 | 85.6 / 0.22 |
+  | A, tips only | 89.2 / 0.68 | 86.9 / 0.62 | 88.0 / 0.15 |
+  | **A, tips + line** | **94.1 / 0.57** | **90.6 / 0.37** | **90.9 / 0.05** |
+  | B, tips + line | 94.1 / 0.92 | 90.2 / 0.43 | 91.3 / 0.10 |
+
+  A at 1-3 mm: wrong frames 2 -> 2, 25 -> 33, 27 -> 2. Out of view, wrong: 0.6 -> 0.1, 11.2 -> 3.1, 0.9 -> 3.5 %. Below 1 mm on r2 wrong 0.24 -> 1.34 %.
+  B does not help, dropped. Part of the gain is the longer training itself (tips-only row).
+  43 of A's 58 wrong frames on r2 (in view) are one place (3867-3907, 3988-3995): both shadow tips inside another object's wide shadow, shown as touching at
+  1-2 mm. The line channels hardly respond there, but the end of the thick shaft shadow (the junction) is in plain sight: use it as evidence next.
+  Not an exam: r1-r3 were all looked at before. Needs a new recording before it goes live.
+- **End of the shaft's shadow as extra evidence** (`step.py`, `jgen.py`, `ftj.py`, `njun.py`, `trk7.py`, weight .3). The shadow turns from thin to thick 2.15 mm behind
+  the tips (2.12 / 2.21 / 2.13 on r1 / r2 / r3). The old `shadow_junction` labels mix this edge with the fork of the jaws; C = A's training + this edge from the log, D = mean of A and C.
+  right / wrong > 1 mm, false touch = frames shown < 0.5 mm at a true height >= 1 mm (out of view included):
+
+  | | r1 | r2 | r3 |
+  |---|---|---|---|
+  | A, tips + line | 94.1 / 0.57, 5 | 90.6 / 0.37, 79 | 90.9 / 0.05, 27 |
+  | C, tips + line | 93.8 / 0.46, 5 | 89.8 / 0.30, 40 | 91.5 / 0.57, 87 |
+  | **C, + shaft** | 95.0 / 0.24, 2 | 90.6 / 0.16, 17 | 91.9 / 0.67, 84 |
+  | D, tips + line | 94.1 / 0.38, 6 | 90.8 / 0.35, 146 | 91.3 / 0.58, 83 |
+  | D, + shaft | 94.9 / 0.38, 3 | 91.4 / 0.20, 125 | 91.6 / 0.79, 67 |
+
+  With the network unchanged the clue gives more right frames and fewer false touches on every recording (A too), but more wrong ones at 1-3 mm on r3 (A 2 -> 29,
+  C 63 -> 72, D 48 -> 73 frames). r2's place with the tips in another shadow: second part fixed, first part (3867-3907) partly.
+  r3 with C: 52 of the wrong frames are one place (2405-2456) with a very faint shadow, all evidence weak; averaging (D) does not cure it.
+  Next: show nothing when all evidence is weak. No more variants on r1-r3 without a new recording.
+- **No depth when all evidence is weak** (`weak.py`): support = sum of the log-likelihood ratios of tips, jaw lines and shaft end at the shown depth, averaged causally over
+  ~10 frames; hidden below a cut-off learnt on the other recordings (costs 2 % of their right frames, fixed before looking). C + shaft, without -> with the rule:
+
+  | | r1 | r2 | r3 |
+  |---|---|---|---|
+  | right / wrong > 1 mm | 95.0 / 0.24 -> 92.5 / 0.20 | 90.6 / 0.16 -> 87.9 / 0.11 | 91.9 / 0.67 -> 90.9 / 0.33 |
+  | false touch, frames | 2 -> 1 | 17 -> 6 | 84 -> 43 |
+  | real touch (< 0.5 mm) shown | 100 -> 100 % | 99.3 -> 99.3 % | 95.6 -> 92.9 % |
+
+  A 5 % cut-off leaves 1 / 3 / 6 false-touch frames but only 88.9 / 83.3 / 88.6 % right and 81.5 % of the real touches on r3. Choose on a new recording, not here.
+  This (C + shaft + 2 % rule) is the frozen candidate for the next exam.
+- Shadow out of view: a wrong depth is shown in 11.2 % of those frames on r2 (r4b 8.2 %).
+- The light must be known to ~0.5 mm; 1 mm off sideways costs up to 32 points of right frames higher up (< 1 mm: no loss).
+- r2 is used up: the next change needs a new recording as its exam. Old videos were not run through the tracker (no calibration or log).
+- Code: `~/bober/kap/runs/sim/code` on maps (`evid2.py`, `hmm.py`, `hmm2.py`, `trk3.py`, `exam.py`), plan and result `work/EXAM_PLAN.txt`, `work/exam.txt`.
+
+### Height tracker, live (off by default)
+`src/mlseg/tracker.py` is the frozen candidate above. Switch: *Height tracker (experimental)* in the orchestrator's source
+panel (works while running, is remembered), `POST /config {"tracker": true}` on the segmenter, or `make ml-cam TRACKER=1`.
+Off, nothing changes. The switch only appears when `weights/tracker.pt` exists (not published yet; `make weights` does not
+fetch it).
+
+* It needs an eye circle and the calibration (read from the orchestrator every 2 s); until then the normal rules apply and
+  the state next to the switch says what is missing.
+* It hands on the two shadow points its height implies (shadow reason `tracked`). Not certain -> no shadow, nothing is
+  pushed, the 3D view keeps the last position.
+* Upside-down images: it steps aside, so the orchestrator's check still reports them.
+* Cost on the Mac: ~9 ms per frame on top of ~70.
+
+**It needs a calibration measured for the session.** r2 through the live code, right / wrong by more than 1 mm:
+
+| calibration | before | tracker |
+|---|---|---|
+| from the other two recordings of that day | 80.6 / 1.33 % | 87.5 / 0.12 % |
+| same, every 2nd frame (~15 fps, as on the Mac) | | 86.2 / 0.06 % |
+| `config/default_calibration.json` (2026-11-09), image turned | 79.0 / 2.88 % | **18.8** / 0.84 % |
+| same, light position corrected | 78.0 / 3.93 % | 34.4 / 1.18 % |
+
+(The "before" column is recomputed from the stored live 3D points, which loses some of the wrong ones: 2.56 % in the
+original run; the tracker's default-calibration runs used every 2nd
+frame.) Between the two days the light moved 0.9 mm and the camera 1.7 mm. With the old calibration the tracker still works
+below 3 mm (< 1 mm: 95 / 0 %, 1-3 mm: 89 / 1.1 %) and mostly shows nothing above. For the recordings of 2026-12-17:
+`make calibration CAL=config/calibration_2026_12_17.json` (image not turned, eye roll reset). For another session:
+`scripts/eval_sim_gt.py <video> --write-calibration <json>` from a recording with its log. Open: finding light and camera
+from the running image.
+
+**Augmentation bug, fixed 2026-12-22:** `PointDataset` seeded its augmentation with `torch.initial_seed()`, which does not
+change while the workers persist. Every frame had only as many different augmentations as there were workers (8), however
+many epochs. All weights up to r6 were trained that way.
 
 ## Train (GPU server)
 ```bash
@@ -285,7 +476,8 @@ where the shadow runs under the rod/forceps).
 two shadows of one light merge, so the tips are not visible at all and nobody can label them. r3 lost the forceps
 shadow there (and, without a hold, the whole forceps): on held-out rod frames with the forceps found, its shadow was
 found in 49 %. Two fixes:
-* `MLDetector` keeps the last tip-to-shadow offset for `MLSEG_SHADOW_HOLD_S` (1 s) when only the shadow is missing.
+* `MLDetector` keeps the last tip-to-shadow offset for up to `MLSEG_SHADOW_HOLD_S` when only the shadow is missing
+  (since 2026-12-22 under [conditions](#holding-a-lost-shadow)).
 * r4 learns to infer the hidden tips from the visible shaft shadow: `--overlay 0.6` lays a real rod shadow
   (`rodshadow.py`, cut out of the darkness map, merged as the darker of both, labels stay at the true tips) across the
   forceps shadow tips of forceps-only frames; plus forceps-shadow labels across short gaps (`gen_rod_temporal.py`, 123).
@@ -359,4 +551,4 @@ right of the centre. The capture card delivers exactly that, so run it with `ROT
 view (`make sim-eval`). Footage turned by 180° against that (logo upside down, instruments from the lower right, like the old
 sample `forceps_lev1.mp4`) gives a tip *behind* the retina ("0.00 mm critical proximity") although the 2D points are right:
 `make ml-cam ROT=180` (`ROTATE=180` for the detector/segmenter, applied before the eye circle, preview and autocircle), then
-`make circle`.
+`make circle`. The orchestrator notices this from the shadows and stops the 3D, see [docs/3d.md](../../docs/3d.md#image-upside-down).

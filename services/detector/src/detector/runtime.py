@@ -27,6 +27,7 @@ class RuntimeConfig:
         self.reset_count = 0          # bumped by restart(): hard reset of background + source
         self.source = source
         self.circle: tuple[float, float, float] | None = None      # in raw source-frame pixels
+        self.tracker: bool | None = None     # height tracker (learned backend); None = never chosen, backend default
         self.path = Path(state_path) if state_path else None
         self._load()
 
@@ -37,6 +38,7 @@ class RuntimeConfig:
             data = json.loads(self.path.read_text())
             self.source = data.get("source", self.source) or self.source
             self.circle = parse_circle(data.get("circle"))
+            self.tracker = data.get("tracker")
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
@@ -58,6 +60,12 @@ class RuntimeConfig:
             self.version += 1
             self._save()
 
+    def set_tracker(self, on: bool) -> None:
+        """Takes effect with the next frame: no new version, the source keeps running."""
+        with self._lock:
+            self.tracker = bool(on)
+            self._save()
+
     def restart(self) -> None:
         """Hard reset: reopen the source from the start and discard everything learned (background)."""
         with self._lock:
@@ -70,7 +78,8 @@ class RuntimeConfig:
 
     def as_dict(self) -> dict:
         c = self.circle
-        return {"source": self.source, "circle": None if c is None else {"cx": c[0], "cy": c[1], "r": c[2]}}
+        return {"source": self.source, "circle": None if c is None else {"cx": c[0], "cy": c[1], "r": c[2]},
+                **({} if self.tracker is None else {"tracker": self.tracker})}
 
 
 def list_video_files(directory: str | None = None) -> list[str]:

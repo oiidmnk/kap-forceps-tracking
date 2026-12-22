@@ -73,6 +73,8 @@ class Detection:
         if self.forceps.ok and self.shadow.ok:
             pts.update({"left_tip_px": list(self.forceps.left_tip), "right_tip_px": list(self.forceps.right_tip),
                         "left_shadow_px": list(self.shadow.left_tip), "right_shadow_px": list(self.shadow.right_tip)})
+            if self.shadow.reason == "tracked":            # computed, not seen: a point of the retina by construction
+                pts["shadow_on_retina"] = True
         if self.rod is not None and self.rod.ok:
             pts.update({"rod_a_px": list(self.rod.ends[0]), "rod_b_px": list(self.rod.ends[1]),
                         "rod_a_shadow_px": list(self.rod.shadow[0]), "rod_b_shadow_px": list(self.rod.shadow[1]),

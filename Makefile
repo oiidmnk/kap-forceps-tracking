@@ -35,14 +35,14 @@ publish-weights:  ## publish services/mlseg/weights/last.pt as a new version: ma
 ml-live: services/mlseg/weights/last.pt  ## learned segmenter, native (uses the Apple GPU via MPS) on :8002; SOURCE=file|url|cam idx, PUSH=1 to feed the orchestrator
 	test -d .venv-ml || (/opt/homebrew/bin/python3.14 -m venv .venv-ml && .venv-ml/bin/pip install -q torch torchvision timm opencv-python-headless numpy fastapi httpx "uvicorn[standard]" python-multipart)
 	VIDEO_DIR="$(CURDIR)/data/video" PYTHONPATH=services/mlseg/src:services/detector/src MLSEG_CKPT=services/mlseg/weights/last.pt DETECTOR_STATE=.segmenter_state.json \
-	SOURCE=$${SOURCE:-data/video/forceps_lev1.mp4} ROTATE=$${ROTATE:-0} BACKGROUND_PATH= ORCHESTRATOR_URL=$${PUSH:+http://localhost:8090} \
+	MLSEG_TRACKER=$(or $(TRACKER),0) SOURCE=$${SOURCE:-data/video/forceps_lev1.mp4} ROTATE=$${ROTATE:-0} BACKGROUND_PATH= ORCHESTRATOR_URL=$${PUSH:+http://localhost:8090} \
 	.venv-ml/bin/uvicorn mlseg.service:app --port 8002
 cams:             ## list capture devices (index + resolution) - the ML venv is created by ml-live/ml-cam
 	test -d .venv-ml || $(MAKE) .venv-ml
 	.venv-ml/bin/python scripts/list_cams.py
 .venv-ml:
 	/opt/homebrew/bin/python3.14 -m venv .venv-ml && .venv-ml/bin/pip install -q torch torchvision timm opencv-python-headless numpy fastapi httpx "uvicorn[standard]" python-multipart
-ml-cam:           ## ONE COMMAND: capture card (CAM=<index>, default 0) -> learned segmenter (Apple GPU) -> orchestrator -> viz.  ROT=180 if the image stands on its head, KEEP=1 keeps the saved eye circle
+ml-cam:           ## ONE COMMAND: capture card (CAM=<index>, default 0) -> learned segmenter (Apple GPU) -> orchestrator -> viz.  ROT=180 if the image stands on its head, KEEP=1 keeps the saved eye circle, TRACKER=1 starts with the height tracker on
 	@docker info >/dev/null 2>&1 || { echo "Docker/OrbStack is not running - start it first (orb start)"; exit 1; }
 	docker compose stop detector
 	docker compose up -d --no-deps orchestrator stream viz
@@ -54,9 +54,10 @@ ml-cam:           ## ONE COMMAND: capture card (CAM=<index>, default 0) -> learn
 	SOURCE=$(CAM) PUSH=1 ROTATE=$(ROT) $(MAKE) ml-live
 circle:           ## fit the eye circle automatically on the running segmenter (retina must be in view); needed after ml-cam
 	curl -s -X POST localhost:8002/config -H 'content-type: application/json' -d "{\"circle\":$$(curl -s localhost:8002/autocircle)}"
-calibration:      ## config/default_calibration.json (trocars, light, eye/jaw size) -> running orchestrator + stream; keeps the eye circle
-	@curl -sf localhost:8090/api/calibration | python3 -c 'import json, sys; cur = json.load(sys.stdin); new = json.load(open("config/default_calibration.json")); [new.pop(k) for k in ("eye_center_px", "eye_radius_px")]; print(json.dumps({**cur, **new}))' \
-	  | curl -sf -X PUT localhost:8090/api/calibration -H 'content-type: application/json' -d @- >/dev/null && echo "calibration (config/default_calibration.json) -> orchestrator"
+CAL ?= config/default_calibration.json
+calibration:      ## CAL=<json>, default config/default_calibration.json (trocars, light, camera, eye/jaw size) -> running orchestrator + stream; keeps the eye circle
+	@curl -sf localhost:8090/api/calibration | python3 -c 'import json, sys; cur = json.load(sys.stdin); new = json.load(open("$(CAL)")); [new.pop(k) for k in ("eye_center_px", "eye_radius_px")]; print(json.dumps({**cur, **new}))' \
+	  | curl -sf -X PUT localhost:8090/api/calibration -H 'content-type: application/json' -d @- >/dev/null && echo "calibration ($(CAL)) -> orchestrator"
 	-@curl -sf -X POST localhost:8090/api/apply-calibration >/dev/null && echo "calibration -> stream"
 ml-down:          ## stop segmenter + dockerised orchestrator/stream/viz
 	-lsof -ti tcp:8002 | xargs kill

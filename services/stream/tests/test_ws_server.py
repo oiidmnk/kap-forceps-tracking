@@ -267,6 +267,16 @@ def test_a_shadow_on_the_rod_is_a_point_of_the_rod():
         assert math.dist(positions["left_tip_forceps"], tips["left"]) > 0.02
 
 
+def test_a_computed_shadow_is_never_taken_for_a_point_of_the_rod():
+    from ws_server import resilient_positions
+
+    data, _ = _scene_with_a_shadow_on_the_rod(3.0)
+    no_rod = {k: v for k, v in data.items() if not k.startswith("rod_")}
+    positions, error = resilient_positions(dict(data, shadow_on_retina=True))
+    assert error is None and positions["shadow_on_rod"] is False
+    assert positions["left_tip_forceps"] == resilient_positions(no_rod)[0]["left_tip_forceps"]
+
+
 def test_a_shadow_beside_the_rod_stays_on_the_retina():
     from ws_server import resilient_positions
 
