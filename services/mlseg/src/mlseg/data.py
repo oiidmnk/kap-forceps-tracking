@@ -28,9 +28,23 @@ def load_frames(folder: str, kind: str | None = None):
         if kind and d["kind"] != kind:
             continue
         img = cv2.imread(jf[:-4] + "png", cv2.IMREAD_COLOR)
-        pts, st = pad_rows(np.array(d["pts"], np.float32), np.array(d["state"], np.int8))
+        pts, st = drop_merged(*pad_rows(np.array(d["pts"], np.float32), np.array(d["state"], np.int8)))
         out.append((os.path.basename(jf)[:-5], img, pts, st))
     return out
+
+
+def drop_merged(pts: np.ndarray, state: np.ndarray):
+    """Both shadow tips labelled on one spot although the jaws are open, or both jaws although their shadows are apart:
+    ignore that pair. One hides the other's tip then, and labels by hand or by a model put both on the front one. By the
+    simulator's log (33 000 frames) the shadow tips are 0.64-2.3 x as far apart as the jaws; in the older sets every fifth
+    labelled frame was not, and the net learned it."""
+    jaws, shadows = (np.linalg.norm(pts[k] - pts[k + 1]) for k in (0, 2))
+    if (state[:4] == 1).all():
+        wrong = 2 if jaws > 12 and shadows < 0.6 * jaws else 0 if shadows > 20 and jaws < 0.35 * shadows else None
+        if wrong is not None:
+            state = state.copy()
+            state[wrong:wrong + 2] = -1
+    return pts, state
 
 
 def pad_rows(pts: np.ndarray, state: np.ndarray):
@@ -148,6 +162,8 @@ class PointDataset(Dataset):
 
     def __getitem__(self, i):
         name, img, pts, state = self.frames[i % len(self.frames)]
-        rng = np.random.default_rng((self.seed, i, torch.initial_seed() % 2**31))
+        # Drawn from the worker's generator, which moves on with every item. (torch.initial_seed() stays the same for as
+        # long as the workers persist: every frame then had only as many different augmentations as there are workers.)
+        rng = np.random.default_rng((self.seed, i, int(torch.randint(2**31, ()))))
         out, hm, p, mask = self.aug(img, pts, rng, state, name)
         return to_tensor(out), torch.from_numpy(hm), torch.from_numpy(p), torch.from_numpy(mask)
