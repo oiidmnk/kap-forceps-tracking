@@ -362,6 +362,34 @@ error 0.12-0.14 mm; sideways 0.4-0.65 mm as before, because a turn about the cen
 were chosen on these recordings, and there is only this one pair of days: **not yet proven on a third day.**
 A calibration of the day can still be loaded: `make calibration CAL=config/calibration_2026_12_17.json`.
 
+#### Retina map (`retina.py`), second tracker weights, not the default
+A frame divided by a picture of the same retina without shadows leaves only tool and shadows, even very faint ones. The map is made
+while running, from earlier frames only: one frame every 2 s for 90 s, laid onto each other by the vessels, bright percentile
+per pixel, in the background. Weights with a fourth input get that picture; the code sees it from the weights. They also find
+the **sides of the shaft's shadow** and the **front corners of the shaft** on the tool. Both only guide the filter; a height is shown
+only if the tips, the jaws or the end of the shaft's shadow support it. `tracker.pt` (t1) works as before.
+
+Try it: `MLSEG_TRACKER_CKPT=services/mlseg/weights/tracker_map.pt make ml-cam TRACKER=1` (file not published yet).
+
+Whole live code, as in the table above (weights that never saw the recording), on the frames where both have found the eye.
+Height within 1 mm / wrong by more:
+
+| | t1 | with retina map |
+|---|---|---|
+| r1 | 90.4 / 0.00 % | 94.4 / 0.11 % |
+| r2 | 89.3 / 0.02 % | 94.3 / 0.04 % |
+| r3 | 84.5 / 0.48 % | 92.4 / **1.60 %** |
+| real touch (< 0.5 mm) shown, r1 / r2 / r3 | 100 / 99.3 / 79.7 % | 100 / 100 / 86.8 % |
+
+* **Why it is not the default:** on r3 (from frame 10709) it shows ~3.5 mm for 4 s while the tool is at 2 mm. The tips' shadow lies right
+  beside the tool there, too faint to see, and the visible end of the shaft's shadow, cut off by the tool, is taken for the jaws. t1 shows nothing there.
+  No rule was made for this one place: r1-r3 have been used for development too often. Decide on a new recording.
+* The map itself makes the difference (offline, same weights family, map withheld: 92.5 / 89.1 / 89.0 % right instead of 94.0 / 91.9 / 94.0).
+* Tips and rod are found about as often as with t1. The eye is found later (first fit after 26-139 s instead of 21-125 s).
+* No map in the first ~18 s. What lies still from the start (a rod nobody has touched) is part of the map until it is moved.
+* Cost: ~20 ms per frame more than t1 on the (busy) Mac, plus the map in a background thread.
+* One training run only. Training and evaluation on maps, `runs/sim/code`: `mapgen.py`, `ftm.py`, `packv.py`, `liveauto2.py`, `same.py`.
+
 **Augmentation bug, fixed 2026-12-22:** `PointDataset` seeded its augmentation with `torch.initial_seed()`, which does not
 change while the workers persist. Every frame had only as many different augmentations as there were workers (8), however
 many epochs. All weights up to r6 were trained that way.

@@ -106,6 +106,7 @@ class Net:
 def detector(monkeypatch, logits=None):
     det = MLDetector.__new__(MLDetector)
     det.roi, det.picker = (540.0, 540.0, 540.0), object()
+    det.retina = None
     det.tracker, det.tracker_seg, det.tracker_on = HeightTracker(PARAMS), Net(), False
     det._calibration = det._calibrated = None
     det._collector, det._fitting, det._every_other, det.eye_fit, det._offset, det.shadow_hold_s = None, False, False, None, None, 0.5
@@ -254,3 +255,89 @@ def test_the_fit_goes_to_the_orchestrator_and_comes_back(monkeypatch):
     assert det._tracker_ready() and det.eye_fit is not None         # its own answer does not start it over
     det.set_tracker(False)
     assert until(lambda: app.state.eye_fit is None)                 # off: the stream has the saved calibration again
+
+
+# -- weights with 14 heatmaps: sides of the shaft's shadow, front corners of the shaft -------
+MORE = dict(PARAMS, corner_edges=[0, 1, 3, 6, 10, 1e9], tables=dict(PARAMS["tables"], sides=STEPS, corners=[6, 4, 2, 0, -2.5]))
+
+
+def scene14(t, depth, sides=True, corners=True, **shadow):
+    logits, height = scene(t, depth, **shadow)
+    g, mid = t.geo, t.geo.along_ray(TIPS)[:, int(round(depth * 20))].mean(0)
+    unit = lambda v: v / np.linalg.norm(v)
+    u = unit(mid - g.entry)
+    yy, xx = np.mgrid[0:384, 0:384]
+    p = np.full((4, 384, 384), 1e-4)
+    for k, s in enumerate((-1, 1)):
+        at = [g.cast(mid - b * u + s * 0.28 * unit(np.cross(u, mid - g.light))) for b in np.linspace(2, 8, 60)] if sides else []
+        front = [mid - 2.0 * u + s * 0.27 * unit(np.cross(u, mid - g.cam))] if corners else []
+        for ch, places in ((k, at), (2 + k, front)):
+            for x in places:
+                c = g.project(x) * 384 / 1080 - 0.5
+                p[ch] = np.maximum(p[ch], 0.95 * np.exp(-((xx - c[0]) ** 2 + (yy - c[1]) ** 2) / 8))
+    more = torch.logit(torch.tensor(p, dtype=torch.float32).clamp(1e-5, 1 - 1e-5))
+    return torch.cat([logits, more]), height
+
+
+def tracker14():
+    t = HeightTracker(MORE)
+    t.calibrate(CAL)
+    return t
+
+
+HIDDEN = dict(tips=False, jaws=False, shaft=False)
+
+
+@pytest.mark.parametrize("depth", [2.0, 5.0, 8.0])
+def test_the_sides_of_the_shafts_shadow_and_its_corners_point_to_the_height(depth):
+    for only in ("sides", "corners"):
+        t = tracker14()
+        t.shaft = np.zeros(12)                              # this clue alone
+        setattr(t, "corners" if only == "sides" else "sides", np.zeros(12))
+        shaft = sum(t._scores(scene14(t, depth, **HIDDEN)[0], TIPS)[3:])
+        best = np.flatnonzero(shaft > shaft.max() - 0.01) / 20
+        assert best.min() - 0.1 <= depth <= best.max() + 0.1 and shaft.max() - np.median(shaft) > 3
+        assert best.max() - best.min() < 2.2
+    t = tracker14()
+    logits, height = scene14(t, depth, **HIDDEN)
+    assert run(t, logits, 40) is None                       # these two against three hidden ones: not enough to show it
+    t.cut = -20.0
+    got = run(t, logits, 40)
+    assert got is not None and abs(got.height - height) < 1.0
+
+
+def test_weights_without_the_new_heatmaps_work_as_before():
+    old, new = tracker(), tracker14()
+    logits, _ = scene(old, 4.0)
+    a = old._scores(logits, TIPS)
+    b = new._scores(torch.cat([logits, torch.full((4, 384, 384), -12.0)]), TIPS)
+    np.testing.assert_allclose(a[2], b[2], atol=1e-6)
+    assert b[3].max() <= a[3].max()                          # nothing seen: no support from the new clues
+
+
+def test_the_retina_map_goes_to_the_trackers_network_only():
+    from mlseg.infer import Segmenter
+    from mlseg.model import KeypointNet
+    from mlseg.retina import SAME
+    pytest.importorskip("timm")
+    seg = Segmenter.__new__(Segmenter)
+    seg.device, seg.size, seg.min_score, seg.amp, seg.wants_map = "cpu", 768, 0.3, False, True
+    seen = []
+    seg.model = lambda x: seen.append(x) or torch.zeros(len(x), 14, 384, 384)
+    img = np.zeros((1080, 1080, 3), np.uint8)
+    seg.peaks([img])
+    seg.peaks([img], maps=[None])
+    seg.peaks([img], maps=[np.full((768, 768), SAME - 40, np.uint8)])
+    assert [x.shape[1] for x in seen] == [4] * 3
+    assert [float(x[:, 3].mean()) for x in seen] == [0, 0, -1]
+    assert KeypointNet(pretrained=False, n_in=4)(torch.zeros(1, 4, 64, 64)).shape == (1, 8, 32, 32)
+
+
+def test_the_guiding_clues_alone_never_show_a_height():
+    """Corners and sides say something about the depth, but too little to be trusted on their own."""
+    for guides, shown in (((), True), (("sides", "corners"), False)):
+        t = HeightTracker(dict(MORE, guides=guides, cut=3.0, tables={**{k: [0] * 5 + STEPS[5:] for k in ("tips", "jaws", "shaft", "sides")},
+                                                                             "corners": [6, 4, 2, 0, -2.5]}))
+        t.calibrate(CAL)
+        logits, _ = scene14(t, 5.0, **HIDDEN)
+        assert (run(t, logits, 60) is not None) is shown

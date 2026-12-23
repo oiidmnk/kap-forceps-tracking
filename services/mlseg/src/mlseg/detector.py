@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import cv2
@@ -13,6 +14,7 @@ from detector.pipeline import Detection, Detector, RodPose, ToolPose
 from . import autocal
 from .infer import Segmenter
 from .picking import SURE, Picker
+from .retina import SIDE, RetinaMap
 from .tracker import HeightTracker
 
 # When a lost shadow may be held (see _hold_shadow), in px of a 1080 px frame. Measured against the simulator's log on
@@ -73,6 +75,9 @@ class MLDetector(Detector):
         self.tracker_on = False
         self.tracker_seg = Segmenter(tracker_ckpt, device, min_score) if tracker_ckpt else None
         self.tracker = HeightTracker(self.tracker_seg.extra) if self.tracker_seg else None
+        self.retina = RetinaMap() if self.tracker_seg and self.tracker_seg.wants_map else None     # shadow-free map, retina.py
+        self._beside = ThreadPoolExecutor(1, "retina")
+        self.bg.reset = self._new_view              # the live worker calls it for a new source
         self._calibration = None                    # (stream inputs, eye circle they belong to, today's fit), see set_calibration
         self._calibrated = None                     # the one the tracker currently uses
         self._collector: autocal.Collector | None = None
@@ -88,6 +93,17 @@ class MLDetector(Detector):
     def set_tracker(self, on: bool) -> None:
         self.tracker_on = bool(on) and self.tracker_available
         self._calibrated = self._collector = self.eye_fit = None      # start afresh with the next live frame
+
+    def _new_view(self) -> None:
+        if self.retina is not None:
+            self._beside.submit(self.retina.reset)          # after the frame it may be working on
+
+    def _divided(self, work: np.ndarray) -> list[Future] | None:
+        """This live frame divided by the retina map, for the tracker's network."""
+        if self.retina is None:
+            return None
+        now = time.monotonic()
+        return [self._beside.submit(lambda: self.retina(cv2.resize(work, (SIDE, SIDE), interpolation=cv2.INTER_AREA), now))]
 
     def set_calibration(self, inputs: dict | None, circle, fitted: dict | None = None) -> None:
         """Calibration as the stream takes it, valid for this eye circle (cx, cy, r); fitted: the same with the eye where it
@@ -143,7 +159,7 @@ class MLDetector(Detector):
         if wait:
             thread.join()
 
-    def _search(self, forceps: MLToolPose, shadow: MLToolPose, side: int, work: np.ndarray) -> MLToolPose:
+    def _search(self, forceps: MLToolPose, shadow: MLToolPose, side: int, work: np.ndarray, maps=None) -> MLToolPose:
         """The stored calibration is of another day, too far off for the tracker: until the eye is found everything is as
         without the tracker (same weights, same rules); its own weights only look at every other frame to find the eye."""
         u = 1080.0 / side
@@ -153,7 +169,7 @@ class MLDetector(Detector):
         else:
             self._every_other = not self._every_other
             if self._every_other:
-                pts, score = (a[0] for a in self.tracker_seg([work]))
+                pts, score = (a[0] for a in self.tracker_seg([work], *([maps] if maps else [])))
                 self._learn_eye(pts * u, score)
             n = min(len(self._collector.frames(time.monotonic())), autocal.FEWEST)
             self._tracker_state = f"finding the eye's position ({n}/{autocal.FEWEST} clear views), normal rules until then"
@@ -182,20 +198,22 @@ class MLDetector(Detector):
         track = adapt and self._tracker_ready()      # live only: a single image has no past
         search = track and self._calibrated[2] is None
         seg = self.tracker_seg if track and not search else self.seg
+        maps = self._divided(work) if track else None
         if self.picker is None:
             pts, score = (a[0] for a in self.seg([work]))
             poses = self._strongest(pts, score, back)
         else:
-            pts, score, pxy, psc = (a[0] for a in seg.peaks([work]))
+            pts, score, pxy, psc = (a[0] for a in (seg.peaks([work], maps=maps) if maps and not search else seg.peaks([work])))
             if self.roi != self._picked_roi:            # another eye circle: other pixels, the light is elsewhere
                 self.picker.reset()
+                self._new_view()
                 self._picked_roi = self.roi
             # only the live stream (adapt) has a previous frame; a single image is picked without memory
             picker = self.picker if adapt else Picker(self.seg.min_score, self.shadow_min)
             poses = self._picked(picker, pts, score, pxy, psc, back, work.shape[0])
         side = work.shape[0] if self.roi is not None else frame.shape[0]
         if search:
-            poses[1] = self._search(*poses, side, work)
+            poses[1] = self._search(*poses, side, work, maps)
         else:
             poses[1] = self._track(*poses, side, pts, score) if track else self._hold_shadow(*poses, side)
         rod = self._rod(pts, score, back) if len(score) >= 10 else None

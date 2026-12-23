@@ -7,6 +7,10 @@ the calibration). Three things are looked up in the network's heatmaps: both sha
 the end of the thick shaft's shadow. A causal Bayes filter carries the answer from frame to frame. A depth is only
 reported when it is certain (`P_SHOWN` within +-1 mm) and the clues support it enough (`cut`); otherwise there is none.
 
+Weights with 14 heatmaps give two more clues, which guide the filter but do not count as support: both sides of the shaft's
+shadow (often still beside the tool when the jaws' shadow is under it), and the shaft's two front corners on the tool itself,
+whose distance from each other and from the tips tells the depth roughly.
+
 The result is handed on as the two shadow points this depth implies, so everything downstream stays as it is.
 How well the scores speak for a depth (`tables`) and `cut` were learnt on other recordings than the one the numbers in the
 README come from; they ship with the weights. Lengths in mm, pixels of the 1080 px normalised eye square.
@@ -27,6 +31,10 @@ DT = np.arange(-6, 7) * 0.1                     # left minus right jaw depth
 JAW_GAP = 0.62                                  # the open tips are at most this far apart
 LAT = np.linspace(-0.12, 0.12, 13)              # sideways tolerance, share of the tip -> shadow offset (light not exact)
 JAW, SHAFT = 1.9, 2.15                          # behind the tips: the jaws' fork; where the shaft's thick shadow begins
+SIDES = np.linspace(2.05, 7.0, 12)              # places along the shaft where the sides of its shadow are looked up
+SIDE_AT, SIDE_PX = 0.28, np.array([-8.0, -4.0, 0.0, 4.0, 8.0])      # half its width; sideways tolerance, px
+CORNER_AT = (2.0, 0.27)                         # the shaft's front corners: behind the tips, to the side
+CORNER_SEEN = 0.5
 ALPHA = 0.3                                     # weight of a frame (neighbouring frames repeat the same evidence)
 P_SHOWN = 0.99
 FPS = 30.0                                      # the motion model is per frame at this rate
@@ -98,6 +106,12 @@ class HeightTracker:
     def __init__(self, params: dict):
         self.edges = np.asarray(params["edges"], float)
         self.tips, self.jaws, self.shaft = (np.asarray(params["tables"][k], float) for k in ("tips", "jaws", "shaft"))
+        more = {k: np.asarray(v, float) for k, v in params["tables"].items()}
+        self.sides, self.corners = more.get("sides"), more.get("corners")        # only weights with 14 heatmaps
+        self.corner_edges = np.asarray(params.get("corner_edges", ()), float)    # px off the place a depth implies
+        # Clues that steer the filter but do not count for `cut`: the corners speak without any shadow, and the sides of a
+        # shadow that runs along the tool fit many depths. On their own they must not show a height.
+        self.guides = set(params.get("guides", ("sides", "corners")))
         self.cut = float(params["cut"])
         self.K, self.B = _motion(), _jaw_motion()
         base = 2 * np.arange(len(TM))
@@ -172,12 +186,65 @@ class HeightTracker:
         own = lambda x: np.stack([np.maximum(x[0, 0], 0.5 * x[1, 0]), np.maximum(x[1, 1], 0.5 * x[0, 1])])
         rate = lambda table, x, ok: np.where(ok, table[np.clip(np.searchsorted(self.edges, x, side="right") - 1, 0, 11)], 0.0)
         both = rate(self.tips, own(e), in_tip) + rate(self.jaws, own(l), m >= 4)
-        return P, tip, both, rate(self.shaft, j, in_at)
+        shaft = rate(self.shaft, j, in_at)
+        guide = np.zeros(len(TT))
+        if self.sides is not None:
+            for name, x in (("sides", self._side_scores(p[10:12], P, look)), ("corners", self._corner_scores(p[12:14], P))):
+                if name in self.guides:
+                    guide = guide + x
+                else:
+                    shaft = shaft + x
+        return P, tip, both, shaft, guide
+
+    def _side_scores(self, maps: torch.Tensor, P: np.ndarray, look) -> np.ndarray:
+        """Both edges of the shaft's shadow, along the shaft."""
+        g, mid = self.geo, P.mean(0)
+        u = mid - g.entry
+        u /= np.linalg.norm(u, axis=-1, keepdims=True)
+        n = np.cross(u, mid - g.light)
+        n /= np.linalg.norm(n, axis=-1, keepdims=True)
+        axis = mid[:, None] - SIDES[:, None] * u[:, None]                        # T,12,3
+        xy = g.project(g.cast(np.stack([axis - SIDE_AT * n[:, None], axis + SIDE_AT * n[:, None]])))       # 2,T,12,2
+        d = np.diff(xy, axis=2)
+        d = np.concatenate([d, d[:, :, -1:]], 2)
+        d /= np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1e-3)
+        off = np.stack([-d[..., 1], d[..., 0]], -1)
+        q = xy[:, :, None] + SIDE_PX[:, None, None] * off[:, :, None]            # 2,T,5,12,2
+        inn = np.linalg.norm(xy - HALF, axis=-1) < 0.97 * HALF
+        m = inn.sum(-1)
+        v = torch.stack([look(maps[k:k + 1], q[k].reshape(-1, 2))[0] for k in (0, 1)]).cpu().numpy().reshape(q.shape[:-1])
+        e = ((v * inn[:, :, None]).sum(-1) / np.maximum(m, 1)[..., None] * np.exp(-(SIDE_PX / 6) ** 2 / 2)).max(-1)   # 2,T
+        ok = m >= 4
+        mean = (e * ok).sum(0) / np.maximum(ok.sum(0), 1)
+        return np.where(ok.any(0), self.sides[np.clip(np.searchsorted(self.edges, mean, side="right") - 1, 0, 11)], 0.0)
+
+    def _corner_scores(self, maps: torch.Tensor, P: np.ndarray) -> np.ndarray:
+        """The shaft's front corners as seen on the tool, against where they would be at each depth."""
+        maps = maps.cpu().numpy()                                                # one transfer
+        at = maps.reshape(2, -1).argmax(1)
+        if maps.reshape(2, -1).max(1).min() <= CORNER_SEEN:
+            return np.zeros(len(TT))
+        g, mid, size, w = self.geo, P.mean(0), maps.shape[-1], maps.shape[-1]
+        seen = []
+        for m, i in zip(maps, at):
+            y, x = np.clip(i // w + np.arange(-3, 4), 0, size - 1), np.clip(i % w + np.arange(-3, 4), 0, size - 1)
+            patch = m[y][:, x]
+            seen.append([(patch.sum(0) @ x / patch.sum() + 0.5) * 2 * HALF / size,
+                         (patch.sum(1) @ y / patch.sum() + 0.5) * 2 * HALF / size])
+        u = mid - g.entry
+        u /= np.linalg.norm(u, axis=-1, keepdims=True)
+        n = np.cross(u, mid - g.cam)
+        n /= np.linalg.norm(n, axis=-1, keepdims=True)
+        back, out = CORNER_AT
+        p = np.stack([g.project(mid - back * u + s * n) for s in (-out, out)])   # 2,T,2
+        miss = np.sqrt((np.linalg.norm(p - np.array(seen)[:, None], axis=-1) ** 2).mean(0))
+        k = np.clip(np.searchsorted(self.corner_edges, miss, side="right") - 1, 0, len(self.corners) - 1)
+        return np.where(np.isfinite(miss), self.corners[k], 0.0)
 
     # -- one frame ---------------------------------------------------------------
     @torch.no_grad()
     def __call__(self, logits: torch.Tensor, tips: np.ndarray | None, now: float) -> Tracked | None:
-        """logits [10,H,W] of this frame, the forceps tips (2x2 px; None: not seen), time in s."""
+        """logits [10 or 14,H,W] of this frame, the forceps tips (2x2 px; None: not seen), time in s."""
         steps = 1 if self.t is None else int(np.clip(round((now - self.t) * FPS), 1, 30))
         self.t = now
         q = self.q
@@ -186,9 +253,9 @@ class HeightTracker:
         if tips is None or not np.isfinite(tips).all():
             self.q = q / q.sum()
             return None
-        P, shadow, both, shaft = self._scores(logits, tips)
+        P, shadow, both, shaft, guide = self._scores(logits, tips)
         gap = min(float(np.linalg.norm(P[0, 40] - P[1, 40])), JAW_GAP)
-        l = ALPHA * (both[0][self.iL] + both[1][self.iR] + shaft[::2][:len(TM), None])
+        l = ALPHA * (both[0][self.iL] + both[1][self.iR] + (shaft + guide)[::2][:len(TM), None])
         l = l - 20.0 * np.maximum(np.abs(DT) - np.sqrt(JAW_GAP ** 2 - gap ** 2) - 0.05, 0)
         q = q * np.exp(l - l.max())
         self.q = q = q / q.sum()

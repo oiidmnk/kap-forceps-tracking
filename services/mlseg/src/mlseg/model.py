@@ -22,9 +22,11 @@ def conv(i, o):
 
 
 class KeypointNet(nn.Module):
-    def __init__(self, backbone: str = "resnet34", pretrained: bool = True, n_out: int = len(CHANNELS), width: int = 64):
+    def __init__(self, backbone: str = "resnet34", pretrained: bool = True, n_out: int = len(CHANNELS), width: int = 64,
+                 n_in: int = 3):
         super().__init__()
-        self.enc = timm.create_model(backbone, pretrained=pretrained, features_only=True, out_indices=(0, 1, 2, 3, 4))
+        self.enc = timm.create_model(backbone, pretrained=pretrained, features_only=True, out_indices=(0, 1, 2, 3, 4),
+                                     in_chans=n_in)      # 4: with the picture divided by the retina map (retina.py)
         ch = self.enc.feature_info.channels()          # strides 2,4,8,16,32
         self.lat = nn.ModuleList([nn.Conv2d(c, width, 1) for c in ch])
         self.dec = nn.ModuleList([conv(width, width) for _ in ch[:-1]])

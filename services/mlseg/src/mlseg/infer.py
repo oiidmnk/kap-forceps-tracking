@@ -1,12 +1,15 @@
 """Inference wrapper: BGR square frame(s) -> keypoint rows in that frame's pixel coords + confidence."""
 from __future__ import annotations
 
+from concurrent.futures import Future
+
 import cv2
 import numpy as np
 import torch
 
 from .data import to_tensor
 from .model import CHANNELS, KeypointNet, decode_rows, peaks
+from .retina import SAME
 
 
 class Segmenter:
@@ -17,28 +20,37 @@ class Segmenter:
         self.logits: torch.Tensor | None = None  # all heatmaps of the last peaks() call
         a = ck["args"]
         self.size, self.min_score = a["size"], min_score
-        self.model = KeypointNet(a["backbone"], pretrained=False, n_out=ck["model"]["head.1.weight"].shape[0])
+        self.model = KeypointNet(a["backbone"], pretrained=False, n_out=ck["model"]["head.1.weight"].shape[0],
+                                  n_in=ck["model"]["enc.conv1.weight"].shape[1])
+        self.wants_map = ck["model"]["enc.conv1.weight"].shape[1] == 4      # the picture divided by the retina map, retina.py
         self.model.load_state_dict(ck["model"])
         self.model.to(self.device).eval()
         self.amp = self.device == "cuda"
 
     @torch.no_grad()
-    def _logits(self, frames: list[np.ndarray]):
+    def _logits(self, frames: list[np.ndarray], maps: list[np.ndarray | None] | None = None):
+        """maps: per frame its picture divided by the retina map (size x size, uint8), None = there is none; or a
+        Future of it, so that it is made while the colour image is being prepared."""
         x = torch.stack([to_tensor(cv2.resize(f, (self.size, self.size), interpolation=cv2.INTER_AREA)) for f in frames])
+        if self.wants_map:
+            m = [d.result() if isinstance(d, Future) else d for d in maps or [None] * len(frames)]
+            m = [None if d is None else torch.from_numpy(d).float() for d in m]
+            m = [torch.zeros(self.size, self.size) if d is None else (d - SAME) / 40 for d in m]
+            x = torch.cat([x, torch.stack(m)[:, None]], 1)
         with torch.autocast(self.device, dtype=torch.bfloat16, enabled=self.amp):
             return self.model(x.to(self.device))
 
     @torch.no_grad()
-    def __call__(self, frames: list[np.ndarray]):
+    def __call__(self, frames: list[np.ndarray], maps=None):
         """-> pts [N,R,2] (px of the input frames), score [N,R]; rows as model.ROWS (6 for older checkpoints).
         Frames must be square."""
-        xy, sc = decode_rows(self._logits(frames)[:, :len(CHANNELS)])
+        xy, sc = decode_rows(self._logits(frames, maps)[:, :len(CHANNELS)])
         return xy.cpu().numpy() * 2 * frames[0].shape[0] / self.size, sc.cpu().numpy()
 
     @torch.no_grad()
-    def peaks(self, frames: list[np.ndarray], k: int = 3):
+    def peaks(self, frames: list[np.ndarray], k: int = 3, maps=None):
         """As __call__, plus the k strongest peaks of every heatmap channel: xy [N,C,k,2], score [N,C,k]."""
-        self.logits = self._logits(frames)
+        self.logits = self._logits(frames, maps)
         lg = self.logits[:, :len(CHANNELS)]      # tracker weights have more channels: the jaws' shadow lines
         scale = 2 * frames[0].shape[0] / self.size
         xy, sc = decode_rows(lg)
