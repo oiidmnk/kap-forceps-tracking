@@ -122,6 +122,7 @@ def detector(monkeypatch, logits=None):
     det.retina = None
     det.tracker, det.tracker_seg, det.tracker_on = HeightTracker(PARAMS), Net(), False
     det._calibration = det._calibrated = None
+    det._turned = False
     det._collector, det._fitting, det._every_other, det.eye_fit, det._offset, det.shadow_hold_s = None, False, False, None, None, 0.5
     det._tracker_state = ""
     clock = [0.0]
@@ -177,7 +178,7 @@ def test_upside_down_image_is_left_to_the_orchestrators_check(monkeypatch):
 
 def test_normal_rules_until_the_eye_is_found_then_the_tracker(monkeypatch):
     det, clock = detector(monkeypatch)
-    used = []
+    used, ways = [], []
 
     class Seg(Net):
         min_score = 0.3
@@ -185,8 +186,9 @@ def test_normal_rules_until_the_eye_is_found_then_the_tracker(monkeypatch):
         def __init__(self, name):
             self.name = name
 
-        def peaks(self, _frames):
+        def peaks(self, _frames, maps=None, turned=False):
             used.append(self.name)
+            ways.append(turned)
             return tuple(np.zeros((1, *s)) for s in ((8, 2), (8,), (8, 3, 2), (8, 3)))
 
         def __call__(self, _frames):
@@ -210,9 +212,12 @@ def test_normal_rules_until_the_eye_is_found_then_the_tracker(monkeypatch):
         return out.shadow
     assert go() is shadow and "finding the eye" in det.tracker_status()["state"]
     assert used.count("normal") == 40 and used.count("tracker collects") == 20 and "tracker" not in used
+    assert not any(ways)                                     # the normal rules see every image as it is
+    ways.clear()
     det.set_calibration(CAL, det.roi, {**CAL})
     used.clear()
     assert go().reason == "tracked" and set(used) == {"tracker"}
+    assert ways == [True, False] * 20                        # the tracker every other one turned by 180 deg
 
 
 def test_the_fit_belongs_to_its_calibration(monkeypatch):
@@ -344,6 +349,18 @@ def test_the_retina_map_goes_to_the_trackers_network_only():
     assert [x.shape[1] for x in seen] == [4] * 3
     assert [float(x[:, 3].mean()) for x in seen] == [0, 0, -1]
     assert KeypointNet(pretrained=False, n_in=4)(torch.zeros(1, 4, 64, 64)).shape == (1, 8, 32, 32)
+
+
+def test_a_turned_image_gives_the_heatmaps_of_the_image_as_it_was():
+    """Seen by a made-up network that marks heatmap px h at image px 2h, as the labels do: not half a px beside it."""
+    from mlseg.infer import Segmenter
+    seg = Segmenter.__new__(Segmenter)
+    seg.device, seg.size, seg.amp, seg.wants_map = "cpu", 768, False, True
+    seg.model = lambda x: x[:, :, ::2, ::2]
+    rng = np.random.default_rng(0)
+    img, m = rng.integers(0, 255, (768, 768, 3), np.uint8), rng.integers(0, 255, (768, 768), np.uint8)
+    a, b = (seg._logits([img], [m], turned=t) for t in (False, True))
+    assert torch.equal(a[..., :-1, :-1], b[..., :-1, :-1])
 
 
 def test_the_guiding_clues_alone_never_show_a_height():

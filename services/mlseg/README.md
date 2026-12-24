@@ -340,7 +340,26 @@ Off, nothing changes. The switch only appears when `weights/tracker.pt` exists: 
   | t1 | 88.6 / 0.00 -> 95.5 / 0.12 % | 82.7 / 0.00 -> **88.8 / 0.02 %** | 87.6 / 0.12 -> 93.0 / 0.26 % |
   | with retina map | 94.6 / 0.04 -> 97.7 / 0.16 % | 91.2 / 0.02 -> **94.4 / 0.05 %** | 96.5 / 0.09 -> 98.5 / 0.09 % |
 
-  Not checked yet: r3 with networks that never saw it. The tables of live results below are from before this change.
+  Checked again with networks that never saw the recording and the eye's position found by the tracker itself, also 7.5 fps:
+  t1 90.3 / 0.06 -> 96.0 / 0.06 (r1), 88.4 / 0.00 -> 93.2 / 0.00 (r2), 86.1 / 0.04 -> 91.5 / 0.04 % (r3); with retina map
+  93.6 / 0.18 -> 97.6 / 0.18, 94.3 / 0.00 -> 96.5 / 0.16, 91.8 / 0.21 -> 93.9 / 0.13 %. The tables of live results below are
+  from before this change.
+
+* Both ways round: while the tracker works, every other frame goes into the network turned by 180 deg (`Segmenter.peaks(turned=)`,
+  the heatmaps are turned back). A scene can be misread one way round for seconds: r3 frames 10690-10850 showed 3.5 mm at 1.9 mm
+  true in all 4 replays with the image turned (`ROT=180`), and nothing in the 4 as recorded. No extra network runs, nothing to tune.
+  Changed live code, 15 fps, unseen recordings, eye found by itself, right / wrong %:
+
+  | | as recorded, before | turned, before | turned, now | as recorded, now |
+  |---|---|---|---|---|
+  | t1 r1 | 95.2 / 0.12 | 93.4 / 0.00 | 94.4 / 0.03 | |
+  | t1 r2 | 93.0 / 0.02 | 92.6 / 0.02 | 93.0 / 0.06 | |
+  | t1 r3 | 91.3 / 0.08 | 90.4 / 0.56 | 90.8 / 0.00 | 91.0 / 0.02 |
+  | map r1 | 97.5 / 0.15 | 96.6 / 0.57 | 96.7 / 0.30 | |
+  | map r2 | 96.2 / 0.19 | 96.0 / 0.06 | 96.2 / 0.11 | |
+  | map r3 | 94.0 / 0.17 | 94.2 / 1.27 | 94.5 / 0.06 | 94.3 / 0.06 |
+
+  Found on r3 and judged on the same three recordings: a new one has to confirm it. Two network runs per frame, averaged, were no better.
 
 * The rod is tracked as before. Its ends / shadow found by r4b and by the tracker's weights (every 60th frame): r1 87 / 51 % and 88 / 65 %,
   r2 86 / 57 % and 88 / 68 %, 0.7-1.4 px apart (r3 shows hardly any rod).

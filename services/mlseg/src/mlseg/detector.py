@@ -81,7 +81,7 @@ class MLDetector(Detector):
         self._calibration = None                    # (stream inputs, eye circle they belong to, today's fit), see set_calibration
         self._calibrated = None                     # the one the tracker currently uses
         self._collector: autocal.Collector | None = None
-        self._fitting = self._every_other = False
+        self._fitting = self._every_other = self._turned = False
         self.eye_fit: dict | None = None            # newest answer to "where does the eye sit today?", for the orchestrator
         self._tracker_state = "waiting for the calibration"
 
@@ -203,7 +203,14 @@ class MLDetector(Detector):
             pts, score = (a[0] for a in self.seg([work]))
             poses = self._strongest(pts, score, back)
         else:
-            pts, score, pxy, psc = (a[0] for a in (seg.peaks([work], maps=maps) if maps and not search else seg.peaks([work])))
+            if track and not search:
+                # Every other frame goes in turned by 180 deg: a scene the network misreads one way round, again and again,
+                # it mostly reads right the other way, and the tracker needs lasting evidence (README, "Both ways round").
+                self._turned = not self._turned
+                got = seg.peaks([work], maps=maps, turned=self._turned)
+            else:
+                got = seg.peaks([work])
+            pts, score, pxy, psc = (a[0] for a in got)
             if self.roi != self._picked_roi:            # another eye circle: other pixels, the light is elsewhere
                 self.picker.reset()
                 self._new_view()
