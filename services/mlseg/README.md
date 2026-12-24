@@ -331,6 +331,17 @@ Off, nothing changes. The switch only appears when `weights/tracker.pt` exists: 
 * Upside-down images: it steps aside, so the orchestrator's check still reports them.
 * Cost on the Mac: ~9 ms per frame on top of ~70.
 
+* Fewer frames per second: a frame's weight grows with the time since the last one (set at 30 fps, at most 1). With a fixed weight a
+  slow computer gathered too little evidence and hid right heights. Same evidence replayed at 7.5 fps with the calibration of that day,
+  right / wrong, fixed weight -> by time (only r2 was unseen by both networks):
+
+  | | r1 | **r2** | r3 |
+  |---|---|---|---|
+  | t1 | 88.6 / 0.00 -> 95.5 / 0.12 % | 82.7 / 0.00 -> **88.8 / 0.02 %** | 87.6 / 0.12 -> 93.0 / 0.26 % |
+  | with retina map | 94.6 / 0.04 -> 97.7 / 0.16 % | 91.2 / 0.02 -> **94.4 / 0.05 %** | 96.5 / 0.09 -> 98.5 / 0.09 % |
+
+  Not checked yet: r3 with networks that never saw it. The tables of live results below are from before this change.
+
 * The rod is tracked as before. Its ends / shadow found by r4b and by the tracker's weights (every 60th frame): r1 87 / 51 % and 88 / 65 %,
   r2 86 / 57 % and 88 / 68 %, 0.7-1.4 px apart (r3 shows hardly any rod).
 

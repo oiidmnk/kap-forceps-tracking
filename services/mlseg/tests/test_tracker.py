@@ -67,6 +67,19 @@ def test_hidden_tips_do_not_matter():
     assert got is not None and abs(got.height - height) < 0.2
 
 
+def test_fewer_frames_per_second_gather_the_same_evidence():
+    """A slow computer sees every third frame; after the same time the tracker must be about as certain."""
+    certain = []
+    for every in (1, 3):
+        t = tracker()
+        logits, _ = scene(t, 4.0, tips=False, shaft=False)              # one clue only: certainty builds up slowly
+        for f in range(0, 7, every):
+            t(logits, TIPS, f / 30)
+        z, k = t.q.sum(1), int(t.q.sum(1).argmax())
+        certain.append(z[max(k - 10, 0):k + 11].sum())
+    assert abs(certain[1] - certain[0]) < 0.01
+
+
 def test_no_shadow_no_height():
     t = tracker()
     logits, _ = scene(t, 4.0, tips=False, jaws=False, shaft=False)

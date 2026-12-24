@@ -35,7 +35,7 @@ SIDES = np.linspace(2.05, 7.0, 12)              # places along the shaft where t
 SIDE_AT, SIDE_PX = 0.28, np.array([-8.0, -4.0, 0.0, 4.0, 8.0])      # half its width; sideways tolerance, px
 CORNER_AT = (2.0, 0.27)                         # the shaft's front corners: behind the tips, to the side
 CORNER_SEEN = 0.5
-ALPHA = 0.3                                     # weight of a frame (neighbouring frames repeat the same evidence)
+ALPHA = 0.3                                     # weight of a frame at FPS (neighbouring frames repeat the same evidence)
 P_SHOWN = 0.99
 FPS = 30.0                                      # the motion model is per frame at this rate
 FLIPPED, LEAST = -0.5, 30                       # as orchestrator.OrientationCheck: shadows fall towards the light
@@ -255,7 +255,8 @@ class HeightTracker:
             return None
         P, shadow, both, shaft, guide = self._scores(logits, tips)
         gap = min(float(np.linalg.norm(P[0, 40] - P[1, 40])), JAW_GAP)
-        l = ALPHA * (both[0][self.iL] + both[1][self.iR] + (shaft + guide)[::2][:len(TM), None])
+        # fewer frames per second: each is newer evidence and has to do the work of the skipped ones
+        l = min(ALPHA * steps, 1.0) * (both[0][self.iL] + both[1][self.iR] + (shaft + guide)[::2][:len(TM), None])
         l = l - 20.0 * np.maximum(np.abs(DT) - np.sqrt(JAW_GAP ** 2 - gap ** 2) - 0.05, 0)
         q = q * np.exp(l - l.max())
         self.q = q = q / q.sum()
