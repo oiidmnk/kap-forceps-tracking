@@ -569,6 +569,13 @@ Forceps on the old footage (same scripts as above), p18 / r3 / r4b: `video.mp4` 
 found (thr 0.1) 0.79 / 0.77 / 0.82 with on/off switches 116 / 94 / 60; container video unchanged (0.996, 0 false
 alarms). p18 and r3 stay available as `weights/p18.pt`, `weights/r3.pt`.
 
+**Rod shadow off the light's rays (2026-12-24).** The strongest two peaks of `rod_shadow_end` are sometimes on the forceps' shadow.
+Live, both shadow ends must now lie on the rays light -> rod end (`picking.Light`, learned while running, its limit for the forceps
+taken over unchanged; no calibration needed), else no rod shadow is reported and the live worker keeps the rod where it was last seen.
+Points of the live tracker code on r1 / r2 (frames with rod and shadow found; judged with that day's calibration and the rod's fixed
+length): clearly wrong (> 40 px off or length > 40 % off) t1 17.1 -> 4.3 % / 17.4 -> 4.2 %, map net 13.0 -> 5.0 % / 16.0 -> 5.3 %;
+of 10 582 right ones none is lost. What remains lies on the ray, at the wrong distance.
+
 **3D check against the video and calibration** (`scripts/fit_calibration.py` -> `config/rod_calibration.json`).
 *Superseded scale and camera, see "Scale and camera" below: the free fit shrinks the scene ~3x.*
 With `config/default_calibration.json` (made for the forceps footage) the 3D scene of `rod.mp4` is wrong: only 3 % of the

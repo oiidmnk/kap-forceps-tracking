@@ -223,7 +223,7 @@ class MLDetector(Detector):
             poses[1] = self._search(*poses, side, work, maps)
         else:
             poses[1] = self._track(*poses, side, pts, score) if track else self._hold_shadow(*poses, side)
-        rod = self._rod(pts, score, back) if len(score) >= 10 else None
+        rod = self._rod(pts, score, back, 1080.0 / work.shape[0], adapt) if len(score) >= 10 else None
         self.view = work if self.roi is not None else frame
         size = work.shape[1::-1] if self.roi is not None else frame.shape[1::-1]
         ms = (cv2.getTickCount() - t0) / cv2.getTickFrequency() * 1000
@@ -300,13 +300,18 @@ class MLDetector(Detector):
         return MLToolPose(True, "held", tip(forceps.left_tip, off[0]), tip(forceps.right_tip, off[1]), None,
                           shadow.scores)
 
-    def _rod(self, pts, score, back) -> RodPose:
+    def _rod(self, pts, score, back, u: float = 1.0, adapt: bool = False) -> RodPose:
         """Rows 6,7: rod ends; 8,9: rod-shadow ends (two peaks per channel). A part is reported when both its
-        peaks pass the threshold; the shadow is paired to the rod ends."""
+        peaks pass the threshold; the shadow is paired to the rod ends. Live (adapt), once the picker knows where the
+        light is, both shadow ends must lie on the rays of their rod ends: else it is another shadow (the forceps') and
+        none is reported. u: px of `pts` -> px of a 1080 px frame."""
         sc = {"rod": float(score[6:8].min()), "rod_shadow": float(score[8:10].min())}
         ends = np.array([back(p) for p in pts[6:8]], np.float64) if sc["rod"] >= self.rod_min else None
         sh = np.array([back(p) for p in pts[8:10]], np.float64) if sc["rod_shadow"] >= self.rod_shadow_min else None
         if ends is not None and sh is not None:
             sh = pair_rod_shadow(ends, sh)
+            light = self.picker.light if adapt and self.picker is not None else None
+            if light is not None and (light.off(pts[6:8] * u, pair_rod_shadow(pts[6:8], pts[8:10]) * u) > 1).any():
+                sh = None
         tup = lambda a: None if a is None else tuple(tuple(float(v) for v in p) for p in a)
         return RodPose(tup(ends), tup(sh), sc)

@@ -38,3 +38,28 @@ def test_forceps_shadow_is_held_briefly_then_dropped(monkeypatch):
     assert held.ok and held.reason == "held" and held.left_tip == (45.0, 2.0) and held.right_tip == (55.0, 2.0)
     t[0] = 101.6
     assert not det._hold_shadow(moved, gone).ok          # older than the hold time
+
+
+def test_a_rod_shadow_off_the_lights_rays_is_another_shadow():
+    from types import SimpleNamespace
+
+    from mlseg.detector import MLDetector
+    from mlseg.picking import Light
+    lamp, light = np.array([1240.0, 130.0]), Light()
+    cast = lambda p, k=1.2: lamp + (np.asarray(p, float) - lamp) * k
+    det = MLDetector.__new__(MLDetector)
+    det.rod_min, det.rod_shadow_min, det.picker = 0.3, 0.2, SimpleNamespace(light=light)
+    ends = np.array([[300.0, 400.0], [420.0, 520.0]])
+    good, bad = cast(ends), np.array([cast(ends[0]), [900.0, 250.0]])          # one end on the forceps' shadow
+
+    def rod(shadow, adapt=True, u=1.0):
+        pts = np.concatenate([np.zeros((6, 2)), ends, shadow]) / u
+        return det._rod(pts, np.ones(10), lambda p: p, u, adapt)
+    assert rod(bad).ok                                                         # light not known yet: as before
+    for p in np.random.default_rng(0).uniform(200, 800, (100, 2)):
+        light.add(p, cast(p))
+        light.step()
+    assert rod(good).ok and rod(good[::-1]).ok and rod(good, u=1.5).ok
+    got = rod(bad)
+    assert got.shadow is None and got.ends is not None and not got.ok
+    assert rod(bad, adapt=False).ok                                            # a single image: no light learnt from it
