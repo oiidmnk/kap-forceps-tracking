@@ -614,7 +614,7 @@ Every 4th frame, right = within 15 px, wrong picture = with an end > 15 px off, 
 So in r2 the rule finds many more ends, but wrong ends did not get fewer: 2.6 % live, 1.5 % with the new weights alone, 2.6 % with the
 rule. The user's labels are few and hard cases, and most are copies of a checked picture to its neighbours (r2: about 30 checked or set
 directly), so a few pictures decide those percentages. The new tracker weights never saw r2 (r1 they did, hence t1 there);
-`last_rod.pt` was trained on all three recordings. Neither is published yet.
+`last_rod.pt` was trained on all three recordings. `make weights ROD=1` fetches both (`rod1`, `tr1`; the defaults stay as they are).
 
 A shadow end under the rod (r1, 127-219 s): median 6 px
 from where it was marked by eye, without the strip 33 px (the wrong one of the two tilts). About 14 ms per frame. While

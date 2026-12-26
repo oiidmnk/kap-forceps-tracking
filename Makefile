@@ -31,9 +31,10 @@ live-url:         ## URL=rtsp://... or http://... MJPEG
 	VIDEO_DIR="$(CURDIR)/data/video" DETECTOR_STATE=.detector_state.json SOURCE=$(URL) BACKGROUND_PATH= ORCHESTRATOR_URL=http://localhost:8090 .venv/bin/uvicorn detector.service:app --port 8001
 services/mlseg/weights/last.pt:
 	scripts/fetch_model.sh
-weights:          ## fetch the latest (or V=<version>) model weights and the height tracker's from musicanalyzer.cc
+weights:          ## fetch the latest (or V=<version>) model weights and the height tracker's from musicanalyzer.cc; ROD=1: those for ROD=1, too
 	scripts/fetch_model.sh $(V)
 	scripts/fetch_model.sh --tracker
+	$(if $(ROD_ON),scripts/fetch_model.sh --rod && scripts/fetch_model.sh --tracker-rod)
 publish-weights:  ## publish services/mlseg/weights/last.pt as a new version: make publish-weights V=v3 M="note"
 	scripts/publish_model.sh $(if $(V),-v $(V)) $(if $(M),-m "$(M)")
 publish-tracker:  ## publish services/mlseg/weights/tracker.pt (height tracker) as a new version of its own: make publish-tracker V=t2 M="note"
@@ -50,7 +51,7 @@ cams:             ## list capture devices (index + resolution) - the ML venv is 
 .venv-ml:
 	/opt/homebrew/bin/python3.14 -m venv .venv-ml && .venv-ml/bin/pip install -q torch torchvision timm opencv-python-headless numpy fastapi httpx "uvicorn[standard]" python-multipart
 rod-weights:
-	@for f in last_rod tracker_rod; do test -f services/mlseg/weights/$$f.pt || { echo "ROD=1 needs services/mlseg/weights/$$f.pt, which is not published yet: ask for it or leave ROD out"; exit 1; }; done
+	@for f in last_rod tracker_rod; do test -f services/mlseg/weights/$$f.pt || { echo "ROD=1 needs services/mlseg/weights/$$f.pt: make weights ROD=1"; exit 1; }; done
 	@case "$(TRACKER)" in ""|0) echo "note: the rod rule only works with the height tracker: add TRACKER=1 or switch it on in the live view";; esac
 ml-cam: $(if $(ROD_ON),rod-weights) ## ONE COMMAND: capture card (CAM=<index>, default 0) -> learned segmenter (Apple GPU) -> orchestrator -> viz.  ROT=180 if the image stands on its head, KEEP=1 keeps the saved eye circle, TRACKER=1 starts with the height tracker on, ROD=1 uses the new rod networks and the rod rule
 	@docker info >/dev/null 2>&1 || { echo "Docker/OrbStack is not running - start it first (orb start)"; exit 1; }
