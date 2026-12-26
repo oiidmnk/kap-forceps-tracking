@@ -119,7 +119,7 @@ class Net:
 def detector(monkeypatch, logits=None):
     det = MLDetector.__new__(MLDetector)
     det.roi, det.picker = (540.0, 540.0, 540.0), object()
-    det.retina = None
+    det.retina = det.rod_poser = None
     det.tracker, det.tracker_seg, det.tracker_on = HeightTracker(PARAMS), Net(), False
     det._calibration = det._calibrated = None
     det._turned = False

@@ -4,6 +4,8 @@ PY := .venv/bin/python
 CAM ?= 0
 SIM ?= TestRuns/mapskap1_2026-10-22_11-00-43+0200_forcepstraining_lev1/mapskap1_2026-10-22_11-00-43+0200_forcepstraining_lev1.mp4
 ROT ?= 0
+# ROD=1: the networks trained on the rod's shadow and the rod rule (services/mlseg, rodpose.py); empty: as before
+ROD ?=
 setup:            ## local dev env (python>=3.10)
 	$(or $(PYTHON),python3) -m venv .venv && .venv/bin/pip install -q -U pip && .venv/bin/pip install -q -e "services/detector[dev]"
 test:
@@ -37,7 +39,8 @@ publish-tracker:  ## publish services/mlseg/weights/tracker.pt (height tracker) 
 	scripts/publish_model.sh --tracker $(if $(V),-v $(V)) $(if $(M),-m "$(M)")
 ml-live: services/mlseg/weights/last.pt  ## learned segmenter, native (uses the Apple GPU via MPS) on :8002; SOURCE=file|url|cam idx, PUSH=1 to feed the orchestrator
 	test -d .venv-ml || (/opt/homebrew/bin/python3.14 -m venv .venv-ml && .venv-ml/bin/pip install -q torch torchvision timm opencv-python-headless numpy fastapi httpx "uvicorn[standard]" python-multipart)
-	VIDEO_DIR="$(CURDIR)/data/video" PYTHONPATH=services/mlseg/src:services/detector/src MLSEG_CKPT=services/mlseg/weights/last.pt DETECTOR_STATE=.segmenter_state.json \
+	VIDEO_DIR="$(CURDIR)/data/video" PYTHONPATH=services/mlseg/src:services/detector/src MLSEG_CKPT=services/mlseg/weights/$(if $(ROD),last_rod,last).pt \
+	MLSEG_TRACKER_CKPT=$${MLSEG_TRACKER_CKPT:-services/mlseg/weights/$(if $(ROD),tracker_rod,tracker).pt} MLSEG_ROD_RULE=$(ROD) DETECTOR_STATE=.segmenter_state.json \
 	MLSEG_TRACKER=$(or $(TRACKER),0) SOURCE=$${SOURCE:-data/video/forceps_lev1.mp4} ROTATE=$${ROTATE:-0} BACKGROUND_PATH= ORCHESTRATOR_URL=$${PUSH:+http://localhost:8090} \
 	.venv-ml/bin/uvicorn mlseg.service:app --port 8002
 cams:             ## list capture devices (index + resolution) - the ML venv is created by ml-live/ml-cam
@@ -45,7 +48,7 @@ cams:             ## list capture devices (index + resolution) - the ML venv is 
 	.venv-ml/bin/python scripts/list_cams.py
 .venv-ml:
 	/opt/homebrew/bin/python3.14 -m venv .venv-ml && .venv-ml/bin/pip install -q torch torchvision timm opencv-python-headless numpy fastapi httpx "uvicorn[standard]" python-multipart
-ml-cam:           ## ONE COMMAND: capture card (CAM=<index>, default 0) -> learned segmenter (Apple GPU) -> orchestrator -> viz.  ROT=180 if the image stands on its head, KEEP=1 keeps the saved eye circle, TRACKER=1 starts with the height tracker on
+ml-cam:           ## ONE COMMAND: capture card (CAM=<index>, default 0) -> learned segmenter (Apple GPU) -> orchestrator -> viz.  ROT=180 if the image stands on its head, KEEP=1 keeps the saved eye circle, TRACKER=1 starts with the height tracker on, ROD=1 uses the new rod networks and the rod rule
 	@docker info >/dev/null 2>&1 || { echo "Docker/OrbStack is not running - start it first (orb start)"; exit 1; }
 	docker compose stop detector
 	docker compose up -d --no-deps orchestrator stream viz

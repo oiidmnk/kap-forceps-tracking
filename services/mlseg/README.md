@@ -576,6 +576,46 @@ Points of the live tracker code on r1 / r2 (frames with rod and shadow found; ju
 length): clearly wrong (> 40 px off or length > 40 % off) t1 17.1 -> 4.3 % / 17.4 -> 4.2 %, map net 13.0 -> 5.0 % / 16.0 -> 5.3 %;
 of 10 582 right ones none is lost. What remains lies on the ray, at the wrong distance.
 
+**The rod's shadow where the network misses it (`rodpose.py`, 2026-12-26; `make ml-cam TRACKER=1 ROD=1`, off by default).**
+Two parts, switched together by `ROD=1` (`last_rod.pt`, `tracker_rod.pt`, `MLSEG_ROD_RULE=1`); without it everything is as before.
+* *Weights* fine-tuned on 4 800 frames of the simulator recordings with checked labels of the rod and its shadow; the forceps' heatmaps
+  were held to those of the weights before.
+* *Rule*, only with the height tracker on and the eye found. The rod's length never changes; it is learnt from about 30 clear views,
+  until then, or while the lengths disagree, everything is as before. A rod end in the image can be at any depth, the other one is
+  then at the rod's length from it: about 200 poses, each with a computed shadow. They are weighed by the image (dark all along the
+  shadow, bright just past its ends; rod, metal and rim say nothing; where the rod covers its shadow, the 2-6 px strip that shows
+  beside it stops where the hidden end is), by the network's peaks, and by how far the rod can have moved
+  since the last frame. Reported only while 95 % of the belief lies within 18 px for both ends. Where the network sees both ends, on the
+  light's rays, at the right length and within 50 px of the computed place, they are taken as they are.
+* *Memory of where it lay* (`_Rest`). A covered rod end is reported where the cover starts, 40 px short, which used to spoil a shadow in
+  full sight. Now two of the four ends (rod, shadow) seen where they were, and none clearly elsewhere, mean the rod lies still: covered ends
+  stay, the others are averaged (1.3 s; the further off, the faster, so movement is not delayed). Both shadow ends seen clearly go before
+  what is remembered. An end that can only be computed glides to a new estimate.
+
+**Development scores, not a test**: the rule was made and tuned looking at both recordings, and part of the labels come from a similar
+computation or were moved towards the method's answer after a look at the picture. A new recording with independent labels is the real test.
+Every 4th frame, right = within 15 px, wrong picture = with an end > 15 px off, eye found by the tracker itself:
+
+| | live today (t1, no rule) | new weights, no rule | with the rule |
+|---|---|---|---|
+| r1: shadow ends right | 71.0 % | - | 95.3 % (t1 weights) |
+| r1: wrong pictures (of 1137) | 6.2 % | - | 3.0 % |
+| r2: shadow ends right | 74.0 % | 75.9 % | 94.5 % (new weights) |
+| r2: wrong pictures (of 1024) | 2.6 % | 1.5 % | 2.9 % |
+| r1, user's labels only: ends right / wrong pictures (of 433) | 38.2 / 3.5 % | - | 96.1 / 0.2 % |
+| r2, user's labels only: ends right / wrong pictures (of 140) | 21.7 / 5.7 % (8) | 22.4 / 2.1 % (3) | 78.9 / 3.6 % (5) |
+
+So in r2 the rule finds many more ends, but wrong ends did not get fewer: 2.6 % live, 1.5 % with the new weights alone, 2.9 % with the
+rule. The user's labels are few and hard cases, and most are copies of a checked picture to its neighbours (r2: about 30 checked or set
+directly), so a few pictures decide those percentages. The new tracker weights never saw r2 (r1 they did, hence t1 there);
+`last_rod.pt` was trained on all three recordings. Neither is published yet.
+
+A shadow end under the rod (r1, 127-219 s): median 6 px
+from where it was marked by eye, without the strip 33 px (the wrong one of the two tilts). About 14 ms per frame. While
+the rod lies still the shadow moves 0.15 px (r1) and 0.17 px (r2) per judged picture (median; without the memory 0.5 and 2.3). Weak spots: the end under
+the rod wanders by 20 px when the forceps' shadow crosses it (r1, 125 s); forceps moving the rod (r2, 430-445 s: found in 2 of 3 frames). A first version without the image (length and
+one end only) placed ends on bright retina for a minute (r1, 127-219 s).
+
 **3D check against the video and calibration** (`scripts/fit_calibration.py` -> `config/rod_calibration.json`).
 *Superseded scale and camera, see "Scale and camera" below: the free fit shrinks the scene ~3x.*
 With `config/default_calibration.json` (made for the forceps footage) the 3D scene of `rod.mp4` is wrong: only 3 % of the

@@ -58,7 +58,8 @@ def create_app(ckpt: str | None = None, cfg: Settings | None = None):
                      shadow_hold_s=float(os.environ.get("MLSEG_SHADOW_HOLD_S") or 0.5),
                      pick=os.environ.get("MLSEG_PICK", "1") != "0",
                      light=os.environ.get("MLSEG_LIGHT", "1") != "0",
-                     tracker_ckpt=str(tracker) if tracker.is_file() else None)
+                     tracker_ckpt=str(tracker) if tracker.is_file() else None,
+                     rod_rule=os.environ.get("MLSEG_ROD_RULE", "0") not in ("", "0"))
     det.set_tracker(os.environ.get("MLSEG_TRACKER", "0") not in ("", "0"))     # start value; the UI switch wins
     if det.tracker_available and cfg.orchestrator_url:
         follow_calibration(det, cfg.orchestrator_url)

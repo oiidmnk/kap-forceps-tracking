@@ -15,6 +15,7 @@ from . import autocal
 from .infer import Segmenter
 from .picking import SURE, Picker
 from .retina import SIDE, RetinaMap
+from .rodpose import RodPoser
 from .tracker import HeightTracker
 
 # When a lost shadow may be held (see _hold_shadow), in px of a 1080 px frame. Measured against the simulator's log on
@@ -56,7 +57,8 @@ class _NoBackground:
 class MLDetector(Detector):
     def __init__(self, ckpt: str, cfg=None, device: str | None = None, min_score: float = 0.3,
                  shadow_min_score: float = 0.1, rod_min_score: float = 0.3, rod_shadow_min_score: float = 0.2,
-                 shadow_hold_s: float = 0.5, pick: bool = True, light: bool = True, tracker_ckpt: str | None = None):
+                 shadow_hold_s: float = 0.5, pick: bool = True, light: bool = True, tracker_ckpt: str | None = None,
+                 rod_rule: bool = False):
         super().__init__(cfg or Settings(background_path=""))
         self.bg = _NoBackground()
         self.seg = Segmenter(ckpt, device, min_score)
@@ -76,6 +78,8 @@ class MLDetector(Detector):
         self.tracker_seg = Segmenter(tracker_ckpt, device, min_score) if tracker_ckpt else None
         self.tracker = HeightTracker(self.tracker_seg.extra) if self.tracker_seg else None
         self.retina = RetinaMap() if self.tracker_seg and self.tracker_seg.wants_map else None     # shadow-free map, retina.py
+        # rodpose.py, the rod's shadow where the network misses it: only with the tracker, it needs the geometry of the day
+        self.rod_poser = RodPoser(rod_min_score, rod_shadow_min_score) if rod_rule else None
         self._beside = ThreadPoolExecutor(1, "retina")
         self.bg.reset = self._new_view              # the live worker calls it for a new source
         self._calibration = None                    # (stream inputs, eye circle they belong to, today's fit), see set_calibration
@@ -95,6 +99,8 @@ class MLDetector(Detector):
         self._calibrated = self._collector = self.eye_fit = None      # start afresh with the next live frame
 
     def _new_view(self) -> None:
+        if self.rod_poser is not None:
+            self.rod_poser.reset()
         if self.retina is not None:
             self._beside.submit(self.retina.reset)          # after the frame it may be working on
 
@@ -223,7 +229,8 @@ class MLDetector(Detector):
             poses[1] = self._search(*poses, side, work, maps)
         else:
             poses[1] = self._track(*poses, side, pts, score) if track else self._hold_shadow(*poses, side)
-        rod = self._rod(pts, score, back, 1080.0 / work.shape[0], adapt) if len(score) >= 10 else None
+        geo = self.tracker.geo if track and not search and self.rod_poser is not None else None
+        rod = self._rod(pts, score, back, 1080.0 / work.shape[0], adapt, geo, work) if len(score) >= 10 else None
         self.view = work if self.roi is not None else frame
         size = work.shape[1::-1] if self.roi is not None else frame.shape[1::-1]
         ms = (cv2.getTickCount() - t0) / cv2.getTickFrequency() * 1000
@@ -300,17 +307,25 @@ class MLDetector(Detector):
         return MLToolPose(True, "held", tip(forceps.left_tip, off[0]), tip(forceps.right_tip, off[1]), None,
                           shadow.scores)
 
-    def _rod(self, pts, score, back, u: float = 1.0, adapt: bool = False) -> RodPose:
+    def _rod(self, pts, score, back, u: float = 1.0, adapt: bool = False, geo=None, work=None) -> RodPose:
         """Rows 6,7: rod ends; 8,9: rod-shadow ends (two peaks per channel). A part is reported when both its
         peaks pass the threshold; the shadow is paired to the rod ends. Live (adapt), once the picker knows where the
         light is, both shadow ends must lie on the rays of their rod ends: else it is another shadow (the forceps') and
-        none is reported. u: px of `pts` -> px of a 1080 px frame."""
+        none is reported. geo (rod rule on, eye found): what the network misses is computed from the rod's length and the
+        image `work` (rodpose.py). u: px of `pts` -> px of a 1080 px frame."""
         sc = {"rod": float(score[6:8].min()), "rod_shadow": float(score[8:10].min())}
         ends = np.array([back(p) for p in pts[6:8]], np.float64) if sc["rod"] >= self.rod_min else None
         sh = np.array([back(p) for p in pts[8:10]], np.float64) if sc["rod_shadow"] >= self.rod_shadow_min else None
-        if ends is not None and sh is not None:
+        light = self.picker.light if adapt and self.picker is not None else None
+        if geo is not None:
+            seen = pair_rod_shadow(pts[6:8], pts[8:10])
+            order = slice(None, None, 1 if np.array_equal(seen, pts[8:10]) else -1)
+            on_ray = light is None or not (light.off(pts[6:8] * u, seen * u) > 1).any()
+            self.rod_poser.calibrate(geo)
+            ends, sh = (None if p is None else np.array([back(q / u) for q in p], np.float64) for p in self.rod_poser(
+                pts[6:8] * u, score[6:8], seen * u, score[8:10][order], on_ray, lambda: work, time.monotonic()))
+        elif ends is not None and sh is not None:
             sh = pair_rod_shadow(ends, sh)
-            light = self.picker.light if adapt and self.picker is not None else None
             if light is not None and (light.off(pts[6:8] * u, pair_rod_shadow(pts[6:8], pts[8:10]) * u) > 1).any():
                 sh = None
         tup = lambda a: None if a is None else tuple(tuple(float(v) for v in p) for p in a)
