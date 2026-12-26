@@ -590,7 +590,13 @@ Two parts, switched together by `ROD=1` (`last_rod.pt`, `tracker_rod.pt`, `MLSEG
 * *Memory of where it lay* (`_Rest`). A covered rod end is reported where the cover starts, 40 px short, which used to spoil a shadow in
   full sight. Now two of the four ends (rod, shadow) seen where they were, and none clearly elsewhere, mean the rod lies still: covered ends
   stay, the others are averaged (1.3 s; the further off, the faster, so movement is not delayed). Both shadow ends seen clearly go before
-  what is remembered. An end that can only be computed glides to a new estimate.
+  what is remembered. An end that can only be computed glides to a new estimate. While it rests, the remembered place is reported even if
+  the computation has no clear answer; it is forgotten after 2 s without a match.
+* Needs `TRACKER=1` and both weights files; make says so. `ROD=0` is the same as leaving it out.
+
+Known limits, seen on drawn pictures: a very faint or missing shadow is often placed under the rod with confidence; after a sudden jump
+with one shadow end in sight the other can be on the wrong side (60-130 px); the 30 views the length is learnt from can be 30 frames of one
+still picture, so a wrong shadow in that one gives a wrong length until as many good frames have come.
 
 **Development scores, not a test**: the rule was made and tuned looking at both recordings, and part of the labels come from a similar
 computation or were moved towards the method's answer after a look at the picture. A new recording with independent labels is the real test.
@@ -599,13 +605,13 @@ Every 4th frame, right = within 15 px, wrong picture = with an end > 15 px off, 
 | | live today (t1, no rule) | new weights, no rule | with the rule |
 |---|---|---|---|
 | r1: shadow ends right | 71.0 % | - | 95.3 % (t1 weights) |
-| r1: wrong pictures (of 1137) | 6.2 % | - | 3.0 % |
-| r2: shadow ends right | 74.0 % | 75.9 % | 94.5 % (new weights) |
-| r2: wrong pictures (of 1024) | 2.6 % | 1.5 % | 2.9 % |
+| r1: wrong pictures (of 1137) | 6.2 % | - | 3.1 % |
+| r2: shadow ends right | 74.0 % | 75.9 % | 94.6 % (new weights) |
+| r2: wrong pictures (of 1024) | 2.6 % | 1.5 % | 2.6 % |
 | r1, user's labels only: ends right / wrong pictures (of 433) | 38.2 / 3.5 % | - | 96.1 / 0.2 % |
 | r2, user's labels only: ends right / wrong pictures (of 140) | 21.7 / 5.7 % (8) | 22.4 / 2.1 % (3) | 78.9 / 3.6 % (5) |
 
-So in r2 the rule finds many more ends, but wrong ends did not get fewer: 2.6 % live, 1.5 % with the new weights alone, 2.9 % with the
+So in r2 the rule finds many more ends, but wrong ends did not get fewer: 2.6 % live, 1.5 % with the new weights alone, 2.6 % with the
 rule. The user's labels are few and hard cases, and most are copies of a checked picture to its neighbours (r2: about 30 checked or set
 directly), so a few pictures decide those percentages. The new tracker weights never saw r2 (r1 they did, hence t1 there);
 `last_rod.pt` was trained on all three recordings. Neither is published yet.

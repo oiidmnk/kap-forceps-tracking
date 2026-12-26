@@ -36,6 +36,7 @@ SHADOW_STILL = 8.0      # px: the same for a shadow end
 CALM = 1.3              # s over which a rod that lies still is averaged
 SLOW = 1.5              # s: the same for an end that can only be computed: that place wanders by 20 px while nothing moves
 DOUBT = 0.3             # s that image or network must contradict a resting rod before it counts as moved
+RIDGE = 5.0             # so many shadow ends does the first guess (geometry right as it is) count
 STEP = 0.133            # s between frames the weights were chosen for; faster frames count less each
 MEMORY = 2.0            # s without the rod: start afresh
 USUAL = 180.0           # px: length of shadow at which its darkness counts as it is; a longer one has more to show
@@ -219,11 +220,14 @@ class RodPoser:
     def _forget(self) -> None:
         self._ends: np.ndarray | None = None                # the rod's ends in the last frame, in the order used here
         self._rest: _Rest | None = None
+        self._taught: np.ndarray | None = None              # the shadow the correction was last learnt from
         self._belief: tuple | None = None                   # poses, their weights, the ends, when
-        self._A, self._B = np.eye(3) * 30, np.zeros((3, 2))     # what is left between geometry and image: a linear fit
+        self._A, self._B = np.eye(3) * RIDGE, np.zeros((3, 2))     # what is left between geometry and image: a linear fit
 
     def calibrate(self, geo) -> None:
         if geo is not self.geo:
+            if self.geo is not None and geo is not None and geo.re != self.geo.re:
+                self._lengths.clear()                       # another size of eye: all lengths change
             self.geo = geo
             self._forget()
 
@@ -308,8 +312,13 @@ class RodPoser:
         d = np.linalg.norm(got[:, None] - peak[None], axis=2)
         if score.min() >= CLEAR and d.min(1).max() <= WIDE and d[0].argmin() != d[1].argmin():
             v = np.concatenate([(raw[best] - 540) / 540, np.ones((2, 1))], 1)
-            self._A = self._A * 0.998 + v.T @ v
-            self._B = self._B * 0.998 + v.T @ (peak[d.argmin(1)] - raw[best])
+            seen = peak[d.argmin(1)]
+            # every place counts once: a rod that lies still for minutes shows two places only, and three numbers fitted to
+            # two places run away elsewhere in the image
+            if self._taught is None or _apart(seen, self._taught) >= STILL:
+                self._taught = seen
+                self._A = self._A * 0.998 + v.T @ v + 0.002 * RIDGE * np.eye(3)
+                self._B = self._B * 0.998 + v.T @ (seen - raw[best])
         for e in (0, 1):
             seen = np.where(score >= PEAK, d[e], np.inf)
             if seen.min() <= WIDE:
@@ -332,6 +341,8 @@ class RodPoser:
             return (ends if seen else None), (shadow if full else None)
         if self._belief is not None and now - self._belief[3] > MEMORY:
             self._ends = self._belief = None
+        if self._rest is not None and not 0 <= now - self._rest.now <= MEMORY:
+            self._rest = None
         if self._rest is not None:
             got = self._resting(ends, rod_score, shadow, score, full and off <= MEET and abs(long / length - 1) <= WRONG,
                                 image, now, length)
@@ -349,8 +360,6 @@ class RodPoser:
         ends, rod_score = r.order(ends, rod_score)
         seen = r.still(ends, rod_score, peak, score, self.least_rod)
         if seen is None:                                    # maybe one bad frame: the place is kept until a new one is known
-            if now - r.now > MEMORY:
-                self._rest = None
             return None
         at, same = seen
         whole = np.stack([ends[k] if at[k] else r.ends[k] for k in (0, 1)])

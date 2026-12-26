@@ -1,4 +1,5 @@
 """The rod's shadow from the rod's length and the image (rodpose.py), on a drawn rod whose exact shadow is known."""
+from copy import deepcopy
 from types import SimpleNamespace
 
 import cv2
@@ -165,6 +166,43 @@ def test_what_is_seen_clearly_goes_before_what_is_remembered(known):
     p._rest.shadow[1] += [15, -13]
     assert p._rest.known == [True, True]
     assert worst(p(ends, ROD, sh, BOTH, True, lambda: picture(ends, sh), t + 0.1)[1], sh) < 3
+
+
+def test_minutes_of_stillness_do_not_spoil_the_next_place(known, monkeypatch):
+    """The correction learnt from two places only must stay harmless elsewhere (it grew to 77 px in 80 s)."""
+    g, p, t = known
+    rng = np.random.default_rng(0)
+    ends, sh = see(g, rod(g, x=0.05))
+    im = picture(ends, sh)
+    light, strip = brightness(im), beside_rod(im, ends)     # the picture stays the same: looked at once, to save time
+    monkeypatch.setattr("mlseg.rodpose.brightness", lambda _: light)
+    monkeypatch.setattr("mlseg.rodpose.beside_rod", lambda *_: strip)
+    for i in range(1200):
+        p(ends + rng.normal(0, 0.5, (2, 2)), ROD, sh + rng.normal(0, 0.5, (2, 2)), BOTH, True, lambda: im, t + i / 15)
+    monkeypatch.undo()
+    corners = np.array([[-0.8, -0.8, 1], [0.8, -0.8, 1], [0.8, 0.8, 1], [-0.8, 0.8, 1]])
+    assert np.abs(corners @ np.linalg.solve(p._A, p._B)).max() < 10
+    for to in (dict(x=-1.5, turn=1.2), dict(x=-1.0, up=4.0, tilt=0.1), dict(x=0.0, up=6.0, tilt=0.6)):
+        q = deepcopy(p)
+        ends, sh = see(g, rod(g, **to))
+        for i in range(15):
+            got = q(ends, ROD, np.array([sh[0], AWAY[0]]), FIRST, False, lambda: picture(ends, sh), t + 80.1 + i / 15)[1]
+        assert got is not None and worst(got, sh) < 15
+
+
+def test_another_size_of_eye_forgets_the_length(known):
+    g, p, _ = known
+    p.calibrate(Geometry({**CAL, "eye_radius_mm": CAL.get("eye_radius_mm", 12.05) + 2}))
+    assert p.length is None
+
+
+def test_the_resting_place_is_forgotten_when_no_frames_come(known):
+    g, p, t = known
+    ends, sh = see(g, rod(g, x=0.05))
+    p(ends, ROD, sh, BOTH, True, lambda: picture(ends, sh), t)
+    p._rest.shadow += 25
+    got = p(ends, ROD, sh, FIRST, False, lambda: picture(ends, sh), t + 600)[1]
+    assert got is None or worst(got, sh) < 20
 
 
 def test_without_a_known_length_everything_is_as_before():
