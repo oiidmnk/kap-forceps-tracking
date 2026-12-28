@@ -1,4 +1,6 @@
 """Height tracker on made-up heatmaps: a known tool, its exact shadow, and the ways it may be hidden."""
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -218,6 +220,34 @@ def test_normal_rules_until_the_eye_is_found_then_the_tracker(monkeypatch):
     used.clear()
     assert go().reason == "tracked" and set(used) == {"tracker"}
     assert ways == [True, False] * 20                        # the tracker every other one turned by 180 deg
+
+
+@pytest.mark.parametrize("upside_down", [False, True])
+def test_the_rod_rule_does_not_wait_for_the_eye(monkeypatch, upside_down):
+    det, clock = detector(monkeypatch)
+
+    class Seg(Net):
+        min_score = 0.3
+
+        def peaks(self, _frames, maps=None, turned=False):
+            return tuple(np.zeros((1, *s)) for s in ((10, 2), (10,), (10, 3, 2), (10, 3)))
+
+        def __call__(self, _frames):
+            return np.zeros((1, 10, 2)), np.zeros((1, 10))
+    det.seg, det.tracker_seg, det.rod_poser = Seg(), Seg(), SimpleNamespace(reset=lambda: None)
+    det._upside_down, det._picked_roi, det.shadow_min = False, det.roi, 0.1
+    det.set_calibration(CAL, det.roi)                       # stored, of another day; no fit yet
+    det.set_tracker(True)
+    det._prepare = lambda f: (f, lambda p: p)
+    det._picked = lambda *_a: [MLToolPose(True, "", *map(tuple, TIPS)), MLToolPose(True, "", (400.0, 640.0), (400.0, 670.0))]
+    monkeypatch.setattr(det.tracker, "upside_down", lambda *_a: upside_down)
+    given = []
+    monkeypatch.setattr(det, "_rod", lambda pts, score, back, u, adapt, geo, work: given.append(geo))
+    clock[0] += 1 / 30
+    det.detect(np.zeros((1080, 1080, 3), np.uint8), adapt=True)
+    assert given == [None if upside_down else det.tracker.geo] and det.tracker.geo is not None
+    det.detect(np.zeros((1080, 1080, 3), np.uint8))          # a single image: no past, no rule
+    assert given[1] is None
 
 
 def test_the_fit_belongs_to_its_calibration(monkeypatch):

@@ -85,7 +85,7 @@ class MLDetector(Detector):
         self._calibration = None                    # (stream inputs, eye circle they belong to, today's fit), see set_calibration
         self._calibrated = None                     # the one the tracker currently uses
         self._collector: autocal.Collector | None = None
-        self._fitting = self._every_other = self._turned = False
+        self._fitting = self._every_other = self._turned = self._upside_down = False
         self.eye_fit: dict | None = None            # newest answer to "where does the eye sit today?", for the orchestrator
         self._tracker_state = "waiting for the calibration"
 
@@ -170,7 +170,8 @@ class MLDetector(Detector):
         without the tracker (same weights, same rules); its own weights only look at every other frame to find the eye."""
         u = 1080.0 / side
         two = lambda p: np.array([p.left_tip, p.right_tip], np.float64) * u if p.ok else None
-        if self.tracker.upside_down(two(forceps), None if shadow.reason == "inferred" else two(shadow)):
+        self._upside_down = self.tracker.upside_down(two(forceps), None if shadow.reason == "inferred" else two(shadow))
+        if self._upside_down:
             self._tracker_state = "image upside down for this calibration"
         else:
             self._every_other = not self._every_other
@@ -229,7 +230,8 @@ class MLDetector(Detector):
             poses[1] = self._search(*poses, side, work, maps)
         else:
             poses[1] = self._track(*poses, side, pts, score) if track else self._hold_shadow(*poses, side)
-        geo = self.tracker.geo if track and not search and self.rod_poser is not None else None
+        # The rod rule does not wait for the eye: a stored calibration a few mm off is good enough for it (README)
+        geo = self.tracker.geo if track and self.rod_poser is not None and not (search and self._upside_down) else None
         rod = self._rod(pts, score, back, 1080.0 / work.shape[0], adapt, geo, work) if len(score) >= 10 else None
         self.view = work if self.roi is not None else frame
         size = work.shape[1::-1] if self.roi is not None else frame.shape[1::-1]
@@ -311,7 +313,7 @@ class MLDetector(Detector):
         """Rows 6,7: rod ends; 8,9: rod-shadow ends (two peaks per channel). A part is reported when both its
         peaks pass the threshold; the shadow is paired to the rod ends. Live (adapt), once the picker knows where the
         light is, both shadow ends must lie on the rays of their rod ends: else it is another shadow (the forceps') and
-        none is reported. geo (rod rule on, eye found): what the network misses is computed from the rod's length and the
+        none is reported. geo (rod rule on): what the network misses is computed from the rod's length and the
         image `work` (rodpose.py). u: px of `pts` -> px of a 1080 px frame."""
         sc = {"rod": float(score[6:8].min()), "rod_shadow": float(score[8:10].min())}
         ends = np.array([back(p) for p in pts[6:8]], np.float64) if sc["rod"] >= self.rod_min else None

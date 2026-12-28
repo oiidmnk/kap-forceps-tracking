@@ -580,8 +580,10 @@ of 10 582 right ones none is lost. What remains lies on the ray, at the wrong di
 Two parts, switched together by `ROD=1` (`last_rod.pt`, `tracker_rod.pt`, `MLSEG_ROD_RULE=1`); without it everything is as before.
 * *Weights* fine-tuned on 4 800 frames of the simulator recordings with checked labels of the rod and its shadow; the forceps' heatmaps
   were held to those of the weights before.
-* *Rule*, only with the height tracker on and the eye found. The rod's length never changes; it is learnt from about 30 clear views,
-  until then, or while the lengths disagree, everything is as before. A rod end in the image can be at any depth, the other one is
+* *Rule*, only with the height tracker on. It starts with the first frame: with the stored calibration until today's eye is found, and
+  with the length of the simulator's rod (2.88 mm) until it is learnt from about 30 clear views. (Until 27 Dec 2026 it waited for
+  both, about a minute, once four.) An image upside down for the calibration, lengths that disagree, or five clear views of quite
+  another length: everything as without the rule. A rod end in the image can be at any depth, the other one is
   then at the rod's length from it: about 200 poses, each with a computed shadow. They are weighed by the image (dark all along the
   shadow, bright just past its ends; rod, metal and rim say nothing; where the rod covers its shadow, the 2-6 px strip that shows
   beside it stops where the hidden end is), by the network's peaks, and by how far the rod can have moved
@@ -592,6 +594,9 @@ Two parts, switched together by `ROD=1` (`last_rod.pt`, `tracker_rod.pt`, `MLSEG
   stay, the others are averaged (1.3 s; the further off, the faster, so movement is not delayed). Both shadow ends seen clearly go before
   what is remembered. An end that can only be computed glides to a new estimate. While it rests, the remembered place is reported even if
   the computation has no clear answer; it is forgotten after 2 s without a match.
+* A rod end covered and the rod not where it was: its pose cannot be computed. If the network sees both shadow ends clearly (>= 0.5),
+  they are reported without the rod (r1 96.4 -> 96.7 % right, r2 95.7 -> 96.6 %; wrong pictures 3.3 and 2.4 -> 2.5 %). Taking a sure
+  network's answer instead of a computed one was tried too: r1 3.1 -> 5.8 % wrong pictures, dropped.
 * Needs `TRACKER=1` and both weights files; make says so. `ROD=0` is the same as leaving it out.
 
 Known limits, seen on drawn pictures: a very faint or missing shadow is often placed under the rod with confidence; after a sudden jump
@@ -610,6 +615,10 @@ Every 4th frame, right = within 15 px, wrong picture = with an end > 15 px off, 
 | r2: wrong pictures (of 1024) | 2.6 % | 1.5 % | 2.6 % |
 | r1, user's labels only: ends right / wrong pictures (of 433) | 38.2 / 3.5 % | - | 96.1 / 0.2 % |
 | r2, user's labels only: ends right / wrong pictures (of 140) | 21.7 / 5.7 % (8) | 22.4 / 2.1 % (3) | 78.9 / 3.6 % (5) |
+
+Since it starts at once (27 Dec 2026, same recordings; five wrong labels of r2 left out): r1 95.3 / 3.1 -> 96.4 / 3.3 %, r2 94.8 / 2.4 ->
+95.7 / 2.4 %; in the first minute r1 86.2 / 1.1 -> 97.7 / 3.4 %, r2 70.6 / 5.7 -> 89.4 / 5.7 %. A calibration 1.5 mm off gave the same.
+Judged with the tracker's network from the first frame; live, `last_rod.pt` runs until the eye is found.
 
 So in r2 the rule finds many more ends, but wrong ends did not get fewer: 2.6 % live, 1.5 % with the new weights alone, 2.6 % with the
 rule. The user's labels are few and hard cases, and most are copies of a checked picture to its neighbours (r2: about 30 checked or set

@@ -10,7 +10,7 @@ Where the rod lay before settles most of what is covered: while enough of its en
 they were, it lies still, and rod and shadow stay (see _Rest).
 Reported only while nearly all belief lies on one place for both ends. Where the network sees both ends, on the light's
 rays, at the rod's length and not far from the computed place, they are taken as they are. The length is learnt while
-running. See the README.
+running; until then it is that of the simulator's rod. See the README.
 
 All px are those of a 1080 px square, times in s."""
 from __future__ import annotations
@@ -23,7 +23,9 @@ import numpy as np
 from .rodcv import _grey_mask, darkness, rod_mask
 
 LENGTHS = 300           # so many of the last measured lengths count
-FEWEST = 30             # before that the length is not known
+FEWEST = 30             # before that the simulator's rod is assumed, ...
+ROD = 2.88              # mm: ... this long, ...
+DENY = 5                # ... unless so many views say it is another one
 SPREAD = 0.1            # nor while they disagree more than this (median deviation): the geometry does not fit
 WRONG = 0.25            # a length this far off is not the rod
 MEET, MEET_CLEAR = 40.0, 20.0   # px by which camera ray and light ray may miss: to be its shadow / to learn the length
@@ -233,9 +235,9 @@ class RodPoser:
 
     @property
     def length(self) -> float | None:
-        if len(self._lengths) < FEWEST:
-            return None
         a = np.array(self._lengths)
+        if len(a) < FEWEST:
+            return None if len(a) >= DENY and abs(np.median(a) / ROD - 1) > WRONG else ROD
         m = float(np.median(a))
         return m if np.median(np.abs(a - m)) < SPREAD * m else None
 
@@ -352,6 +354,8 @@ class RodPoser:
                                       image, now, length)
         if ends_ is not None and shadow_ is not None:
             self._rest = _Rest(ends_, shadow_, now, shadow, score)
+        if shadow_ is None and rod_score.min() < self.least_rod <= rod_score.max() and score.min() >= CLEAR:
+            return ends_, shadow.copy()                     # a rod end is covered, its shadow is not: both ends seen clearly
         return ends_, shadow_
 
     def _resting(self, ends, rod_score, peak, score, fits, image, now, length):

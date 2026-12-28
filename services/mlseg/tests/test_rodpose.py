@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("torch")
 from mlseg.detector import MLDetector
-from mlseg.rodpose import FEWEST, UNKNOWN, RodPoser, _fits_beside, beside_rod, brightness
+from mlseg.rodpose import DENY, FEWEST, ROD as USUAL_ROD, UNKNOWN, RodPoser, _fits_beside, beside_rod, brightness
 from mlseg.tracker import Geometry
 from test_tracker import CAL
 
@@ -107,7 +107,9 @@ def test_a_covered_end_stays_where_it_was_only_while_the_other_does(known):
     half = np.array([ends[0] + 1, [100.0, 100.0]])
     e, got = p(half, FIRST, sh, BOTH, False, lambda: picture(ends, sh, cover=ends[1]), t + 0.1)
     assert worst(e, ends) < 3 and worst(got, sh) < 25
-    assert p(half + 30, FIRST, sh, BOTH, False, lambda: picture(ends, sh), t + 0.2) == (None, None)
+    e, got = p(half + 30, FIRST, sh, BOTH, False, lambda: picture(ends, sh), t + 0.2)
+    assert e is None and np.allclose(got, sh)               # no pose any more, only what the network clearly sees
+    assert p(half + 30, FIRST, sh, FIRST, False, lambda: picture(ends, sh), t + 0.3) == (None, None)
 
 
 def test_a_covered_rod_end_does_not_move_a_shadow_that_lies_still(known):
@@ -193,7 +195,7 @@ def test_minutes_of_stillness_do_not_spoil_the_next_place(known, monkeypatch):
 def test_another_size_of_eye_forgets_the_length(known):
     g, p, _ = known
     p.calibrate(Geometry({**CAL, "eye_radius_mm": CAL.get("eye_radius_mm", 12.05) + 2}))
-    assert p.length is None
+    assert not p._lengths and p.length == USUAL_ROD
 
 
 def test_the_resting_place_is_forgotten_when_no_frames_come(known):
@@ -205,9 +207,28 @@ def test_the_resting_place_is_forgotten_when_no_frames_come(known):
     assert got is None or worst(got, sh) < 20
 
 
+def test_it_works_from_the_first_frame_on():
+    """The simulator's rod has a known length: no waiting for 30 clear views."""
+    g, p = Geometry(CAL), RodPoser()
+    p.calibrate(g)
+    ends, sh = see(g, rod(g))
+    for i in range(15):
+        got = p(ends, ROD, np.array([sh[0], AWAY[0]]), FIRST, True, lambda: picture(ends, sh), i / 15)[1]
+    assert not p._lengths and got is not None and worst(got, sh) < 15
+
+
+@pytest.mark.parametrize("score, shown", [(BOTH, True), (FIRST, False)])
+def test_a_covered_rod_end_does_not_hide_a_shadow_in_full_sight(known, score, shown):
+    g, p, t = known
+    ends, sh = see(g, rod(g, x=1.5, turn=1.2))              # moved meanwhile, one end now under the forceps
+    got = p(np.array([ends[0], AWAY[0]]), FIRST, sh, score, False, lambda: picture(ends, sh, cover=ends[1]), t)
+    assert got[0] is None and (np.allclose(got[1], sh) if shown else got[1] is None)
+
+
 def test_without_a_known_length_everything_is_as_before():
     g, p, rng = Geometry(CAL), RodPoser(), np.random.default_rng(0)
     p.calibrate(g)
+    p._lengths.extend([4.5] * DENY)                      # clear views of another rod than the simulator's
     ends, sh = see(g, rod(g))
     never = lambda: pytest.fail("no need to look at the image")
     assert p(ends, ROD, sh, BOTH, True, never, 0.0)[1] is sh
@@ -224,7 +245,7 @@ def test_a_new_view_forgets_all_and_a_new_eye_position_only_the_place(known):
     p.calibrate(Geometry(CAL))
     assert p._belief is None and p.length is not None
     p.reset()
-    assert p.length is None
+    assert not p._lengths and p.length == USUAL_ROD
 
 
 def test_the_detector_asks_it_only_with_the_trackers_geometry(known, monkeypatch):
